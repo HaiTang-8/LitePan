@@ -6,6 +6,7 @@ export interface EmbyConfig {
   emby_url: string;
   api_key: string;
   proxy_port: string;
+  strm_path_maps?: string;
   direct_strm_clients: string;
   proxy_url: string;
   running: boolean;
@@ -18,6 +19,7 @@ export interface EmbyConfigUpdate {
   emby_url: string;
   api_key: string;
   proxy_port: string;
+  strm_path_maps?: string;
   direct_strm_clients: string;
 }
 
@@ -30,6 +32,7 @@ export interface EmbyLibrary {
   id: string;
   name: string;
   collection_type?: string;
+  locations?: string[];
 }
 
 export interface EmbyRefreshRequest {

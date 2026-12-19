@@ -37,6 +37,7 @@ type metadataSyncer struct {
 	client       *http.Client
 	onProgress   ScanProgressReporter
 	recordChange scanChangeRecorder
+	onChange     func(PathChange)
 	resolveMu    sync.Mutex
 }
 
@@ -81,6 +82,9 @@ func (m *metadataSyncer) syncFiles(ctx context.Context, accountID int64, root st
 		stateMu.Lock()
 		if made {
 			created++
+			if m.onChange != nil {
+				m.onChange(PathChange{RelPath: normalizeChangeRelPath(item.relPath), UpdateType: PathChangeCreated})
+			}
 		}
 		done++
 		reportMetadataProgress(m.onProgress, done, total, metadataProgressLabel(item.relPath))
@@ -105,6 +109,11 @@ func (m *metadataSyncer) syncFiles(ctx context.Context, accountID int64, root st
 			continue
 		}
 		if migrated {
+			if m.onChange != nil && item.legacyRelPath != "" {
+				stateMu.Lock()
+				m.onChange(PathChange{RelPath: normalizeChangeRelPath(item.legacyRelPath), UpdateType: PathChangeDeleted})
+				stateMu.Unlock()
+			}
 			finish(item, true)
 			continue
 		}

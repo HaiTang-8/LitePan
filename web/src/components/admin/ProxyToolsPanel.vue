@@ -38,6 +38,7 @@ function emptyEmbyDraft(name = "") {
     emby_url: "",
     api_key: "",
     proxy_port: "",
+    strm_path_maps: "",
     direct_strm_clients: "",
   };
 }
@@ -76,6 +77,13 @@ const embyFields: ProxyField[] = [
     helpBody: "在 Emby 或 Jellyfin 后台生成 API Key，粘贴到这里，用来连接媒体服务器、扫库和补全媒体信息。",
   },
   {
+    key: "strm_path_maps",
+    label: "Emby/JF STRM 目录",
+    placeholder: "/media/strm（留空则自动匹配）",
+    helpTitle: "Emby/JF STRM 目录说明",
+    helpBody: "用于自动联动按路径增量扫库，填写 Emby/Jellyfin 内看到的 STRM 根目录，例如 <code>/media/strm</code>。<br>多个挂载目录可用分号隔开，例如 <code>电影=>/media/movies;剧集=>/media/tv</code>。<br>两边路径一致或媒体库目录与任务输出目录一致时可留空。",
+  },
+  {
     key: "proxy_port",
     label: "反代端口",
     inputmode: "numeric",
@@ -109,6 +117,7 @@ function loadEmbyDraft(config: EmbyConfig) {
     emby_url: config.emby_url,
     api_key: config.api_key,
     proxy_port: String(config.proxy_port || ""),
+    strm_path_maps: config.strm_path_maps || "",
     direct_strm_clients: config.direct_strm_clients || "",
   });
 }
@@ -132,6 +141,7 @@ function updatesFromConfigs(configs: EmbyConfig[]): EmbyConfigUpdate[] {
     emby_url: item.emby_url,
     api_key: item.api_key,
     proxy_port: String(item.proxy_port || ""),
+    strm_path_maps: item.strm_path_maps || "",
     direct_strm_clients: item.direct_strm_clients || "",
   }));
 }
@@ -163,6 +173,7 @@ async function saveEmby() {
     emby_url: embyDraft.emby_url,
     api_key: embyDraft.api_key,
     proxy_port: embyDraft.proxy_port,
+    strm_path_maps: embyDraft.strm_path_maps,
     direct_strm_clients: embyDraft.direct_strm_clients,
   };
   const editing = embyConfigs.value.find((item) => item.id === embySelectedID.value);
@@ -193,6 +204,7 @@ async function testEmby() {
       emby_url: embyDraft.emby_url,
       api_key: embyDraft.api_key,
       proxy_port: embyDraft.proxy_port,
+      strm_path_maps: embyDraft.strm_path_maps,
       direct_strm_clients: embyDraft.direct_strm_clients,
     });
     toast.success("Emby/Jellyfin 连接成功");

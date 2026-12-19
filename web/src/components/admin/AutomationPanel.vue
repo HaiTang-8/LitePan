@@ -559,9 +559,23 @@
                 @update:model-value="embyId => onEmbyConfigChange(configAction, embyId)"
               />
             </div>
+            <div v-if="configAction.type === 'emby_refresh'" class="cfg-row">
+              <label>扫描方式</label>
+              <AppSelect v-model="configAction.params.scan_mode" :options="embyRefreshScanModeOptions" />
+              <div v-if="configAction.params.scan_mode === 'incremental'" class="field-tip">将前面 STRM / 刮削实际变动的路径通知 Emby/Jellyfin 局部扫库，无变动时自动跳过。</div>
+            </div>
+            <div v-if="configAction.type === 'emby_refresh' && configAction.params.scan_mode === 'incremental'" class="cfg-row">
+              <label>无法增量时</label>
+              <AppSelect v-model="configAction.params.fallback_mode" :options="embyRefreshFallbackOptions" />
+              <div class="field-tip">无上游变动路径、路径未匹配到媒体库或单次变动超过 200 个时生效；若容器路径不同，可在 Emby/JF 配置中填写 STRM 目录。</div>
+            </div>
             <div class="cfg-row">
-              <label>执行范围</label>
-              <AppSelect v-model="configAction.params.mode" :options="embyRefreshModeOptions" @update:model-value="mode => onEmbyRefreshModeChange(configAction, mode)" />
+              <label>{{ configAction.type === 'emby_refresh' && configAction.params.scan_mode === 'incremental' ? '作用范围' : '执行范围' }}</label>
+              <AppSelect
+                v-model="configAction.params.mode"
+                :options="configAction.type === 'emby_refresh' && configAction.params.scan_mode === 'incremental' ? embyIncrementalScopeOptions : embyRefreshModeOptions"
+                @update:model-value="mode => onEmbyRefreshModeChange(configAction, mode)"
+              />
             </div>
             <div v-if="configAction.params.mode === 'library'" class="cfg-row">
               <label>媒体库</label>
@@ -726,6 +740,12 @@ const normalizeEmbyActionParams = params => ({
   library_name: String(params.library_name || '')
 })
 
+const normalizeEmbyRefreshActionParams = params => ({
+  ...normalizeEmbyActionParams(params),
+  scan_mode: params.scan_mode === 'incremental' ? 'incremental' : 'full',
+  fallback_mode: params.fallback_mode === 'skip' ? 'skip' : 'scan'
+})
+
 const canApplyEmbyAction = action => Boolean(findEmbyConfig(action?.params?.emby_id)?.emby_url) && (
   action?.params?.mode !== 'library' || Boolean(String(action?.params?.library_id || '').trim())
 )
@@ -840,8 +860,9 @@ const ACTION_DEFINITIONS = {
     label: 'Emby/JF 扫库',
     optionLabel: 'Emby/JF 扫库',
     icon: 'server',
-    desc: '通知 Emby/Jellyfin 扫描全部媒体库，或只扫描指定媒体库',
-    ...embyScopedActionDefinition,
+    desc: '支持按上游改动路径增量通知扫库，或扫描指定/全部媒体库',
+    normalize: normalizeEmbyRefreshActionParams,
+    canApply: canApplyEmbyAction,
     nodeTitle: action => `Emby/JF ${embyRefreshModeLabel(action)}「${embyRefreshTargetLabel(action)}」`,
     previewTitle: action => `Emby/JF ${embyRefreshModeLabel(action)}[${embyRefreshTargetLabel(action)}]`
   },
@@ -956,6 +977,21 @@ const strmScrapeFailurePolicyOptions = [
 const embyRefreshModeOptions = [
   { value: 'global', label: '全局媒体库扫描' },
   { value: 'library', label: '指定媒体库扫描' }
+]
+
+const embyIncrementalScopeOptions = [
+  { value: 'global', label: '全部媒体库' },
+  { value: 'library', label: '指定媒体库' }
+]
+
+const embyRefreshScanModeOptions = [
+  { value: 'incremental', label: '仅扫描改动路径（推荐）' },
+  { value: 'full', label: '始终按范围全量扫描' }
+]
+
+const embyRefreshFallbackOptions = [
+  { value: 'scan', label: '降级为按范围扫库（默认）' },
+  { value: 'skip', label: '跳过扫库' }
 ]
 
 const fnosRefreshModeOptions = [
@@ -1625,6 +1661,10 @@ const normalizeEmbyScopedAction = (action) => {
   if (!isEmbyScopedAction(action)) return
   if (!findEmbyConfig(action.params.emby_id)) action.params.emby_id = defaultEmbyConfig()?.id || ''
   action.params.mode = action.params.mode === 'library' ? 'library' : 'global'
+  if (action.type === 'emby_refresh') {
+    action.params.scan_mode = action.params.scan_mode === 'incremental' ? 'incremental' : 'full'
+    action.params.fallback_mode = action.params.fallback_mode === 'skip' ? 'skip' : 'scan'
+  }
   if (action.params.mode !== 'library') {
     action.params.library_id = ''
     action.params.library_name = ''
@@ -1718,7 +1758,7 @@ const createAction = (type) => ({
   type,
   name: '',
   condition: form.actions.length === 0 ? 'always' : 'prev_success',
-  params: normalizeParams(type)
+  params: normalizeParams(type, type === 'emby_refresh' ? { scan_mode: 'incremental', fallback_mode: 'scan' } : {})
 })
 
 const removeAction = (index) => {
@@ -1878,9 +1918,12 @@ const embyDisplayLabel = (action) => {
   return config?.name || '未选择 Emby/Jellyfin'
 }
 
-const embyRefreshModeLabel = (action) => (
-  action?.params?.mode === 'library' ? '指定媒体库扫描' : '全局媒体库扫描'
-)
+const embyRefreshModeLabel = (action) => {
+  if (action?.type === 'emby_refresh' && action?.params?.scan_mode === 'incremental') {
+    return action?.params?.mode === 'library' ? '指定库增量扫描' : '改动路径增量扫描'
+  }
+  return action?.params?.mode === 'library' ? '指定媒体库扫描' : '全局媒体库扫描'
+}
 
 const embyRefreshTargetLabel = (action) => {
   const embyName = embyDisplayLabel(action)

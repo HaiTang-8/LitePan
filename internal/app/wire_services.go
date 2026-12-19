@@ -179,6 +179,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		Settings: st.settings,
 		Playback: playbackSvc,
 		Strm:     strmSvc,
+		StrmDir:  cfg.StrmDir,
 		Log:      logs.For(logx.ModuleSystem),
 		ResolvePath: func(ctx context.Context, accountID int64, rootID, relativePath string) (string, error) {
 			item, err := fileSvc.ResolvePath(ctx, accountID, rootID, relativePath)

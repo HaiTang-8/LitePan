@@ -39,11 +39,13 @@ type Service struct {
 	strmDir  string
 	log      *slog.Logger
 
-	mu          sync.Mutex
-	operationMu sync.Mutex
-	progress    Progress
-	cancel      context.CancelFunc
-	indexLocks  sync.Map // taskID -> *sync.Mutex
+	mu                sync.Mutex
+	operationMu       sync.Mutex
+	progress          Progress
+	cancel            context.CancelFunc
+	lastRunChanges    map[int64]strm.ScanChangeReport
+	nextRunChangeSeq  uint64
+	indexLocks        sync.Map // taskID -> *sync.Mutex
 }
 
 func New(opts Options) *Service {
@@ -56,13 +58,42 @@ func New(opts Options) *Service {
 		strmDir = filepath.Join(filepath.Dir(filepath.Clean(opts.DataDir)), "strm")
 	}
 	return &Service{
-		strm:     opts.Strm,
-		settings: opts.Settings,
-		bus:      opts.Bus,
-		dataDir:  opts.DataDir,
-		strmDir:  strmDir,
-		log:      log,
+		strm:           opts.Strm,
+		settings:       opts.Settings,
+		bus:            opts.Bus,
+		dataDir:        opts.DataDir,
+		strmDir:        strmDir,
+		log:            log,
+		lastRunChanges: make(map[int64]strm.ScanChangeReport),
 	}
+}
+
+func (s *Service) RunChangeSeq(taskID int64) uint64 {
+	if s == nil || taskID <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	seq := s.lastRunChanges[taskID].Seq
+	s.mu.Unlock()
+	return seq
+}
+
+func (s *Service) LastRunChangesAfter(taskID int64, afterSeq uint64) (strm.ScanChangeReport, bool) {
+	if s == nil || taskID <= 0 {
+		return strm.ScanChangeReport{}, false
+	}
+	s.mu.Lock()
+	report, ok := s.lastRunChanges[taskID]
+	s.mu.Unlock()
+	if !ok || report.Seq <= afterSeq {
+		return strm.ScanChangeReport{}, false
+	}
+	if len(report.Changes) > 0 {
+		cloned := make([]strm.PathChange, len(report.Changes))
+		copy(cloned, report.Changes)
+		report.Changes = cloned
+	}
+	return report, true
 }
 
 func (s *Service) GetProgress() Progress {
@@ -513,6 +544,28 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 		p.Error = ""
 	})
 
+	taskRelDir := strm.TaskRelDir(task.GroupDir, task.OutputFolder)
+	strmDirAbs := s.strmDir
+	if abs, aerr := filepath.Abs(strmDirAbs); aerr == nil {
+		strmDirAbs = abs
+	}
+	var changed []strm.PathChange
+	defer func() {
+		s.mu.Lock()
+		if s.lastRunChanges == nil {
+			s.lastRunChanges = make(map[int64]strm.ScanChangeReport)
+		}
+		s.nextRunChangeSeq++
+		s.lastRunChanges[req.StrmTaskID] = strm.ScanChangeReport{
+			Seq:        s.nextRunChangeSeq,
+			TaskID:     req.StrmTaskID,
+			TaskRelDir: taskRelDir,
+			FinishedAt: time.Now(),
+			Changes:    changed,
+		}
+		s.mu.Unlock()
+	}()
+
 	interval := time.Duration(cfg.TmdbRequestIntervalMS) * time.Millisecond
 	if interval < 200*time.Millisecond {
 		interval = 300 * time.Millisecond
@@ -582,6 +635,21 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 			continue
 		}
 		s.upsertIndexItem(ctx, req.StrmTaskID, root, g)
+		targetPath, isDir := g.absDir, true
+		if g.flatFile != "" {
+			targetPath, isDir = g.flatFile, false
+		}
+		if rel, relErr := filepath.Rel(strmDirAbs, targetPath); relErr == nil {
+			relSlash := filepath.ToSlash(filepath.Clean(rel))
+			if relSlash != "." && relSlash != "" && !strings.HasPrefix(relSlash, "../") && relSlash != ".." {
+				changed = append(changed, strm.PathChange{
+					RelPath:    relSlash,
+					TaskRelDir: taskRelDir,
+					UpdateType: strm.PathChangeModified,
+					IsDir:      isDir,
+				})
+			}
+		}
 		updated := buildItem(req.StrmTaskID, root, g)
 		s.setProgress(func(p *Progress) {
 			p.Done = i + 1

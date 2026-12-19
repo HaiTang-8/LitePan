@@ -10,8 +10,71 @@ import (
 
 	"litepan/internal/domain"
 	"litepan/internal/embyproxy"
+	"litepan/internal/strm"
 	"litepan/internal/strmscrape"
 )
+
+type trackedMediaChange struct {
+	seq    int
+	change embyproxy.MediaPathChange
+}
+
+type runChangeTracker struct {
+	seq              int
+	upstreamCount    int
+	changes          []trackedMediaChange
+	consumedByTarget map[string]int
+}
+
+func newRunChangeTracker() *runChangeTracker {
+	return &runChangeTracker{consumedByTarget: make(map[string]int)}
+}
+
+func (t *runChangeTracker) recordUpstream(changes []strm.PathChange) {
+	if t == nil {
+		return
+	}
+	t.upstreamCount++
+	for _, ch := range changes {
+		t.seq++
+		t.changes = append(t.changes, trackedMediaChange{
+			seq: t.seq,
+			change: embyproxy.MediaPathChange{
+				RelPath:    ch.RelPath,
+				TaskRelDir: ch.TaskRelDir,
+				UpdateType: ch.UpdateType,
+				IsDir:      ch.IsDir,
+			},
+		})
+	}
+}
+
+func (t *runChangeTracker) pendingFor(targetKey string) (bool, []embyproxy.MediaPathChange, int) {
+	if t == nil {
+		return false, nil, 0
+	}
+	lastSeq := t.consumedByTarget[targetKey]
+	var out []embyproxy.MediaPathChange
+	for _, item := range t.changes {
+		if item.seq > lastSeq {
+			out = append(out, item.change)
+		}
+	}
+	return t.upstreamCount > 0, out, t.seq
+}
+
+func (t *runChangeTracker) markConsumed(targetKey string, seq int) {
+	if t == nil {
+		return
+	}
+	if seq > t.consumedByTarget[targetKey] {
+		t.consumedByTarget[targetKey] = seq
+	}
+}
+
+func embyChangeTargetKey(params embyRefreshActionParams) string {
+	return params.configID + "|" + params.mode + "|" + params.libraryID
+}
 
 func (s *Service) RunAsync(ctx context.Context, id int64, triggerSource string) (map[string]any, error) {
 	res := s.submitRun(id, triggerSource, false)
@@ -65,6 +128,7 @@ func (s *Service) runRule(queued queuedRun) {
 	run.ID = runID
 
 	steps := make([]map[string]any, 0, len(actions))
+	tracker := newRunChangeTracker()
 	previousSuccess := true
 	message := "执行完成"
 	status := domain.AutomationRunSuccess
@@ -84,7 +148,7 @@ func (s *Service) runRule(queued queuedRun) {
 		}
 		if shouldRunAction(action.Condition, previousSuccess, i) {
 			s.setRunningStep(id, i, name, action.Type)
-			result := s.executeAction(ctx, action, actions[i+1:])
+			result := s.executeActionWithTracker(ctx, action, actions[i+1:], tracker)
 			for k, v := range result {
 				step[k] = v
 			}
@@ -122,6 +186,10 @@ func (s *Service) runRule(queued queuedRun) {
 }
 
 func (s *Service) executeAction(ctx context.Context, action preparedAction, following []preparedAction) map[string]any {
+	return s.executeActionWithTracker(ctx, action, following, nil)
+}
+
+func (s *Service) executeActionWithTracker(ctx context.Context, action preparedAction, following []preparedAction, tracker *runChangeTracker) map[string]any {
 	switch action.Type {
 	case domain.AutomationActionCacheClear:
 		return s.runCacheClear(ctx, following)
@@ -130,11 +198,11 @@ func (s *Service) executeAction(ctx context.Context, action preparedAction, foll
 	case domain.AutomationActionOrganize:
 		return s.runOrganize(ctx, action.organize)
 	case domain.AutomationActionStrm:
-		return s.runStrm(ctx, action.strm)
+		return s.runStrm(ctx, action.strm, tracker)
 	case domain.AutomationActionStrmScrape:
-		return s.runStrmScrape(ctx, parseStrmScrapeActionParams(action.Params))
+		return s.runStrmScrape(ctx, parseStrmScrapeActionParams(action.Params), tracker)
 	case domain.AutomationActionEmbyRefresh:
-		return s.runEmbyRefresh(ctx, parseEmbyActionParams(action.Params))
+		return s.runEmbyRefresh(ctx, parseEmbyRefreshActionParams(action.Params), tracker)
 	case domain.AutomationActionEmbyCompleteMediaInfo:
 		return s.runEmbyCompleteMediaInfo(ctx, parseEmbyActionParams(action.Params))
 	case domain.AutomationActionFnosScan:
@@ -316,7 +384,7 @@ func evaluateOrganizeAction(summary map[string]any, maxRisk int, runCompleted bo
 	}
 }
 
-func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string]any {
+func (s *Service) runStrm(ctx context.Context, params strmScanParams, tracker *runChangeTracker) map[string]any {
 	taskID := params.taskID
 	if taskID <= 0 {
 		return map[string]any{"status": "failed", "success": false, "message": "未选择 STRM 任务"}
@@ -325,6 +393,7 @@ func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string
 		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
 	}
 	startedAt := time.Now()
+	beforeSeq := s.strm.ScanChangeSeq(taskID)
 	if _, err := s.strm.RunTaskNow(ctx, taskID, params.runMode, domain.StrmRunAutomation); err != nil {
 		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
 	}
@@ -339,10 +408,20 @@ func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string
 	if err != nil {
 		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
 	}
-	success := !updated.LastScan.IsZero() && !updated.LastScan.Before(startedAt.Add(-time.Second)) && updated.LastScanStatus != "failed"
+	success := !updated.LastScan.IsZero() && !updated.LastScan.Before(startedAt.Add(-time.Second)) &&
+		updated.LastScanStatus != "failed" && updated.LastScanStatus != "stopped"
+	changedCount := 0
+	if success {
+		if report, ok := s.strm.LastScanChangesAfter(taskID, beforeSeq); ok {
+			tracker.recordUpstream(report.Changes)
+			changedCount = len(report.Changes)
+		}
+	}
 	message := "STRM 任务执行完成"
 	if !success {
-		if msg := strings.TrimSpace(updated.ErrorMessage); msg != "" {
+		if updated.LastScanStatus == "stopped" {
+			message = "STRM 任务已停止"
+		} else if msg := strings.TrimSpace(updated.ErrorMessage); msg != "" {
 			message = msg
 		} else {
 			message = "STRM 任务执行失败"
@@ -356,11 +435,12 @@ func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string
 			"task_id":          updated.ID,
 			"name":             updated.Name,
 			"last_scan_status": updated.LastScanStatus,
+			"changed_count":    changedCount,
 		},
 	}
 }
 
-func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionParams) map[string]any {
+func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionParams, tracker *runChangeTracker) map[string]any {
 	if s.strmScrape == nil {
 		return map[string]any{"status": "failed", "success": false, "message": "STRM 刮削服务未就绪"}
 	}
@@ -372,6 +452,7 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 	if err != nil {
 		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
 	}
+	beforeSeq := s.strmScrape.RunChangeSeq(taskID)
 	req := strmscrape.RunRequest{
 		StrmTaskID: taskID,
 		WriteMode:  params.writeMode,
@@ -383,6 +464,13 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 		progress := s.strmScrape.GetProgress()
 		if !progress.Running {
 			status, success := strmScrapeOutcome(progress, params.failurePolicy)
+			changedCount := 0
+			if success {
+				if report, ok := s.strmScrape.LastRunChangesAfter(taskID, beforeSeq); ok {
+					tracker.recordUpstream(report.Changes)
+					changedCount = len(report.Changes)
+				}
+			}
 			message := strings.TrimSpace(progress.Message)
 			if message == "" {
 				if strings.TrimSpace(progress.Error) == "" {
@@ -408,6 +496,7 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 					"skipped":        progress.Skipped,
 					"failed":         progress.Failed,
 					"failure_policy": params.failurePolicy,
+					"changed_count":  changedCount,
 				},
 			}
 		}
@@ -434,35 +523,90 @@ func strmScrapeOutcome(progress strmscrape.Progress, policy string) (string, boo
 	return "partial", true
 }
 
-func (s *Service) runEmbyRefresh(ctx context.Context, params embyActionParams) map[string]any {
+func (s *Service) runEmbyRefresh(ctx context.Context, params embyRefreshActionParams, tracker *runChangeTracker) map[string]any {
 	if s.emby == nil {
 		return map[string]any{"status": "failed", "success": false, "message": "Emby/Jellyfin 服务未就绪"}
 	}
 	req := embyproxy.RefreshRequest{
-		ConfigID:  params.configID,
-		Mode:      params.mode,
-		LibraryID: params.libraryID,
+		ConfigID:     params.configID,
+		Mode:         params.mode,
+		LibraryID:    params.libraryID,
+		ScanMode:     params.scanMode,
+		FallbackMode: params.fallbackMode,
+	}
+	targetKey := embyChangeTargetKey(params)
+	consumedSeq := 0
+	if params.scanMode == embyproxy.ScanModeIncremental {
+		req.HasUpstream, req.Changes, consumedSeq = tracker.pendingFor(targetKey)
 	}
 	result, err := s.emby.RefreshLibrary(ctx, req)
 	if err != nil {
 		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
 	}
-	message := "已通知 Emby/Jellyfin 扫描全部媒体库"
-	if result.Mode == "library" && result.LibraryName != "" {
-		message = "已通知 Emby/Jellyfin 扫描媒体库：" + result.LibraryName
+	if params.scanMode == embyproxy.ScanModeIncremental {
+		tracker.markConsumed(targetKey, consumedSeq)
+	}
+	message := formatEmbyRefreshMessage(result)
+	data := map[string]any{
+		"emby_id":      result.ConfigID,
+		"emby_name":    result.ConfigName,
+		"mode":         result.Mode,
+		"scan_mode":    params.scanMode,
+		"task_id":      result.TaskID,
+		"library_id":   result.LibraryID,
+		"library_name": result.LibraryName,
+	}
+	if result.PathsCount > 0 {
+		data["paths_count"] = result.PathsCount
+	}
+	if len(result.SamplePaths) > 0 {
+		data["sample_paths"] = result.SamplePaths
+	}
+	if result.Fallback {
+		data["fallback"] = true
+	}
+	if result.FallbackReason != "" {
+		data["fallback_reason"] = result.FallbackReason
+	}
+	if result.SkipReason != "" {
+		data["skip_reason"] = result.SkipReason
 	}
 	return map[string]any{
 		"status":  "success",
 		"success": true,
 		"message": message,
-		"data": map[string]any{
-			"emby_id":      result.ConfigID,
-			"emby_name":    result.ConfigName,
-			"mode":         result.Mode,
-			"task_id":      result.TaskID,
-			"library_id":   result.LibraryID,
-			"library_name": result.LibraryName,
-		},
+		"data":    data,
+	}
+}
+
+func formatEmbyRefreshMessage(result embyproxy.RefreshResult) string {
+	switch result.Mode {
+	case "path":
+		if result.LibraryName != "" {
+			return fmt.Sprintf("已按路径通知 Emby/Jellyfin 增量扫描（%s，%d 个路径）", result.LibraryName, result.PathsCount)
+		}
+		return fmt.Sprintf("已按路径通知 Emby/Jellyfin 增量扫描（%d 个路径）", result.PathsCount)
+	case "skipped":
+		if msg := strings.TrimSpace(result.SkipReason); msg != "" {
+			return msg
+		}
+		return "已跳过通知 Emby/Jellyfin"
+	case "library":
+		if result.Fallback && result.FallbackReason != "" {
+			if result.LibraryName != "" {
+				return fmt.Sprintf("%s，已降级扫描媒体库：%s", result.FallbackReason, result.LibraryName)
+			}
+			return result.FallbackReason + "，已降级扫描指定媒体库"
+		}
+		if result.LibraryName != "" {
+			return "已通知 Emby/Jellyfin 扫描媒体库：" + result.LibraryName
+		}
+		return "已通知 Emby/Jellyfin 扫描指定媒体库"
+	default:
+		if result.Fallback && result.FallbackReason != "" {
+			return result.FallbackReason + "，已降级扫描全部媒体库"
+		}
+		return "已通知 Emby/Jellyfin 扫描全部媒体库"
 	}
 }
 

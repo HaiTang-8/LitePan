@@ -53,6 +53,8 @@ type Service struct {
 	waitingRuns              map[int64]queuedRun
 	nextRunOrder             uint64
 	scanProgress             map[int64]liveScanProgress
+	lastScanChanges          map[int64]ScanChangeReport
+	nextScanChangeSeq        uint64
 	fileOperations           map[int64]struct{}
 	internalMutationUntil    map[int64]time.Time
 	organizeBusy             RunningAccountLister
@@ -110,9 +112,41 @@ func NewService(opts ServiceOptions) *Service {
 		dirtyAccounts:         make(map[int64]bool),
 		pendingRun:            make(map[int64]pendingScan),
 		waitingRuns:           make(map[int64]queuedRun),
+		lastScanChanges:       make(map[int64]ScanChangeReport),
 		fileOperations:        make(map[int64]struct{}),
 		internalMutationUntil: make(map[int64]time.Time),
 	}
+}
+
+func (s *Service) StrmDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.strmDir
+}
+
+func (s *Service) ScanChangeSeq(taskID int64) uint64 {
+	if s == nil || taskID <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	seq := s.lastScanChanges[taskID].Seq
+	s.mu.Unlock()
+	return seq
+}
+
+func (s *Service) LastScanChangesAfter(taskID int64, afterSeq uint64) (ScanChangeReport, bool) {
+	if s == nil || taskID <= 0 {
+		return ScanChangeReport{}, false
+	}
+	s.mu.Lock()
+	report, ok := s.lastScanChanges[taskID]
+	s.mu.Unlock()
+	if !ok || report.Seq <= afterSeq {
+		return ScanChangeReport{}, false
+	}
+	report.Changes = clonePathChanges(report.Changes)
+	return report, true
 }
 
 func (s *Service) SetOrganizeBusyChecker(checker RunningAccountLister) {
@@ -419,6 +453,7 @@ func (s *Service) DeleteTask(ctx context.Context, id int64, deleteStrmFiles bool
 	removeStrmScrapeIndex(s.dataDir, id)
 	s.mu.Lock()
 	s.clearTaskRunState(id, task.AccountID)
+	delete(s.lastScanChanges, id)
 	s.mu.Unlock()
 	s.endLiveScan(id)
 	return nil

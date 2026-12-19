@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -53,6 +54,7 @@ type Service struct {
 	settings *settings.Service
 	playback *playback.Service
 	strm     *strm.Service
+	strmDir  string
 	log      *slog.Logger
 	client   *http.Client
 
@@ -76,6 +78,7 @@ type Options struct {
 	Settings    *settings.Service
 	Playback    *playback.Service
 	Strm        *strm.Service
+	StrmDir     string
 	Log         *slog.Logger
 	ResolvePath func(context.Context, int64, string, string) (string, error)
 }
@@ -86,6 +89,7 @@ type Config struct {
 	EmbyURL           string `json:"emby_url"`
 	APIKey            string `json:"api_key"`
 	Port              string `json:"proxy_port"`
+	StrmPathMaps      string `json:"strm_path_maps"`
 	DirectSTRMClients string `json:"direct_strm_clients"`
 	ProxyURL          string `json:"proxy_url"`
 	Running           bool   `json:"running"`
@@ -98,6 +102,7 @@ type storedConfig struct {
 	EmbyURL           string `json:"emby_url"`
 	APIKey            string `json:"api_key"`
 	Port              string `json:"proxy_port"`
+	StrmPathMaps      string `json:"strm_path_maps,omitempty"`
 	DirectSTRMClients string `json:"direct_strm_clients,omitempty"`
 }
 
@@ -107,6 +112,7 @@ type UpdateRequest struct {
 	EmbyURL           string                   `json:"emby_url"`
 	APIKey            string                   `json:"api_key"`
 	Port              jsonvalue.FlexibleString `json:"proxy_port"`
+	StrmPathMaps      string                   `json:"strm_path_maps"`
 	DirectSTRMClients string                   `json:"direct_strm_clients"`
 }
 
@@ -116,24 +122,34 @@ type State struct {
 }
 
 type RefreshResult struct {
-	ConfigID    string `json:"config_id"`
-	ConfigName  string `json:"config_name"`
-	Mode        string `json:"mode"`
-	TaskID      string `json:"task_id,omitempty"`
-	LibraryID   string `json:"library_id,omitempty"`
-	LibraryName string `json:"library_name,omitempty"`
+	ConfigID       string   `json:"config_id"`
+	ConfigName     string   `json:"config_name"`
+	Mode           string   `json:"mode"`
+	TaskID         string   `json:"task_id,omitempty"`
+	LibraryID      string   `json:"library_id,omitempty"`
+	LibraryName    string   `json:"library_name,omitempty"`
+	PathsCount     int      `json:"paths_count,omitempty"`
+	SamplePaths    []string `json:"sample_paths,omitempty"`
+	Fallback       bool     `json:"fallback,omitempty"`
+	FallbackReason string   `json:"fallback_reason,omitempty"`
+	SkipReason     string   `json:"skip_reason,omitempty"`
 }
 
 type RefreshRequest struct {
-	ConfigID  string `json:"config_id"`
-	Mode      string `json:"mode"`
-	LibraryID string `json:"library_id"`
+	ConfigID     string            `json:"config_id"`
+	Mode         string            `json:"mode"`
+	LibraryID    string            `json:"library_id"`
+	ScanMode     string            `json:"scan_mode,omitempty"`
+	FallbackMode string            `json:"fallback_mode,omitempty"`
+	HasUpstream  bool              `json:"has_upstream,omitempty"`
+	Changes      []MediaPathChange `json:"changes,omitempty"`
 }
 
 type Library struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	CollectionType string `json:"collection_type,omitempty"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	CollectionType string   `json:"collection_type,omitempty"`
+	Locations      []string `json:"locations,omitempty"`
 }
 
 func New(opts Options) *Service {
@@ -145,10 +161,22 @@ func New(opts Options) *Service {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+	strmDir := strings.TrimSpace(opts.StrmDir)
+	if strmDir == "" && opts.Strm != nil {
+		strmDir = strings.TrimSpace(opts.Strm.StrmDir())
+	}
+	if strmDir != "" {
+		if abs, err := filepath.Abs(strmDir); err == nil {
+			strmDir = abs
+		} else {
+			strmDir = filepath.Clean(strmDir)
+		}
+	}
 	return &Service{
 		settings:         opts.Settings,
 		playback:         opts.Playback,
 		strm:             opts.Strm,
+		strmDir:          strmDir,
 		log:              log,
 		client:           client,
 		runtimes:         map[string]*runtime{},
@@ -259,7 +287,7 @@ func storedConfigs(configs []Config) []storedConfig {
 	for _, cfg := range configs {
 		out = append(out, storedConfig{
 			ID: cfg.ID, Name: cfg.Name, EmbyURL: cfg.EmbyURL, APIKey: cfg.APIKey, Port: cfg.Port,
-			DirectSTRMClients: cfg.DirectSTRMClients,
+			StrmPathMaps: cfg.StrmPathMaps, DirectSTRMClients: cfg.DirectSTRMClients,
 		})
 	}
 	return out
@@ -357,11 +385,13 @@ func (s *Service) listLibraries(ctx context.Context, cfg Config) ([]Library, err
 		return nil, domain.Errorf(domain.CodeValidation, "请先填写 Emby/Jellyfin API Key")
 	}
 	base := strings.TrimRight(cfg.EmbyURL, "/")
+	usedSelectable := true
 	items, status, err := s.fetchLibraries(ctx, base+"/Library/SelectableMediaFolders", cfg.APIKey)
 	if err != nil {
 		return nil, err
 	}
 	if status == http.StatusNotFound {
+		usedSelectable = false
 		items, status, err = s.fetchLibraries(ctx, base+"/Library/VirtualFolders", cfg.APIKey)
 		if err != nil {
 			return nil, err
@@ -371,17 +401,28 @@ func (s *Service) listLibraries(ctx context.Context, cfg Config) ([]Library, err
 		return nil, embyTestHTTPError(status)
 	}
 	out := make([]Library, 0, len(items))
+	hasMissingLocation := false
 	for _, item := range items {
 		id := strings.TrimSpace(stringValue(item, "Id", "ItemId"))
 		name := strings.TrimSpace(anyString(item["Name"]))
 		if id == "" || name == "" {
 			continue
 		}
+		locations := extractLibraryLocations(item)
+		if len(locations) == 0 {
+			hasMissingLocation = true
+		}
 		out = append(out, Library{
 			ID:             id,
 			Name:           name,
 			CollectionType: strings.TrimSpace(anyString(item["CollectionType"])),
+			Locations:      locations,
 		})
+	}
+	if usedSelectable && len(out) > 0 && hasMissingLocation {
+		if extra, extraStatus, extraErr := s.fetchLibraries(ctx, base+"/Library/VirtualFolders", cfg.APIKey); extraErr == nil && extraStatus < 400 {
+			mergeLibraryLocations(out, extra)
+		}
 	}
 	return out, nil
 }
@@ -422,6 +463,10 @@ func (s *Service) RefreshLibrary(ctx context.Context, req RefreshRequest) (Refre
 	mode := strings.TrimSpace(req.Mode)
 	if mode == "" {
 		mode = "global"
+	}
+	if strings.TrimSpace(req.ScanMode) == ScanModeIncremental {
+		result, err := s.refreshIncremental(ctx, cfg, mode, req)
+		return withRefreshConfig(result, cfg), err
 	}
 	if mode == "library" {
 		result, err := s.refreshLibraryByID(ctx, cfg, strings.TrimSpace(req.LibraryID))
@@ -567,6 +612,7 @@ func ConfigFromUpdate(in UpdateRequest) (Config, error) {
 		EmbyURL:           embyURL,
 		APIKey:            strings.TrimSpace(in.APIKey),
 		Port:              port,
+		StrmPathMaps:      normalizeStrmPathMaps(in.StrmPathMaps),
 		DirectSTRMClients: proxybase.NormalizeClientKeywords(in.DirectSTRMClients),
 	}, nil
 }
@@ -704,6 +750,7 @@ func (s *Service) configsFromSettings() []Config {
 		configs[i].EmbyURL = strings.TrimRight(strings.TrimSpace(configs[i].EmbyURL), "/")
 		configs[i].APIKey = strings.TrimSpace(configs[i].APIKey)
 		configs[i].Port = strings.TrimSpace(configs[i].Port)
+		configs[i].StrmPathMaps = normalizeStrmPathMaps(configs[i].StrmPathMaps)
 		configs[i].DirectSTRMClients = proxybase.NormalizeClientKeywords(configs[i].DirectSTRMClients)
 	}
 	return configs
@@ -1486,8 +1533,12 @@ func stringValue(m map[string]any, keys ...string) string {
 		return ""
 	}
 	for _, key := range keys {
-		if v, ok := m[key]; ok {
-			return strings.TrimSpace(fmt.Sprint(v))
+		v, ok := m[key]
+		if !ok || v == nil {
+			continue
+		}
+		if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
+			return s
 		}
 	}
 	return ""

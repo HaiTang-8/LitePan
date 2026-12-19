@@ -65,6 +65,7 @@ type ScanResult struct {
 	ProtectReason  string // 保护原因（写入任务状态与通知）
 	Failures       []ScanFailure
 	fullScope      bool
+	Changes        []PathChange
 }
 
 type scanScope struct {
@@ -296,8 +297,17 @@ func (f scanFinalizer) writeStrm(selected []mediaCandidate, owners scanOwnership
 		switch action {
 		case strmFileCreate:
 			result.GeneratedCount++
+			result.Changes = appendPathChange(result.Changes, relSlash, f.rules.outputRelDir, PathChangeCreated, false)
 		case strmFileUpdate:
 			result.UpdatedCount++
+			if plan.action == strmFileUpdate || plan.legacyPath != "" {
+				result.Changes = appendPathChange(result.Changes, relSlash, f.rules.outputRelDir, PathChangeModified, false)
+			}
+		}
+		if plan.legacyPath != "" {
+			if legacyRel, relErr := filepath.Rel(f.root, plan.legacyPath); relErr == nil {
+				result.Changes = appendPathChange(result.Changes, legacyRel, f.rules.outputRelDir, PathChangeDeleted, false)
+			}
 		}
 	}
 	return result, seen
@@ -325,6 +335,9 @@ func (f scanFinalizer) syncAndCleanup(result *ScanResult, harvest scanHarvest, c
 		})
 		result.GeneratedCount += syncResult.Downloaded
 		result.RemovedCount += syncResult.Deleted
+		for _, ch := range syncResult.Changes {
+			result.Changes = appendPathChange(result.Changes, ch.RelPath, f.rules.outputRelDir, ch.UpdateType, ch.IsDir)
+		}
 		if err != nil {
 			return err
 		}
@@ -332,8 +345,9 @@ func (f scanFinalizer) syncAndCleanup(result *ScanResult, harvest scanHarvest, c
 	if !cleanupEnabled {
 		return nil
 	}
-	removed, err := plan.apply(f.ctx, f.deps.recordChange)
+	removed, removedChanges, err := plan.applyWithChanges(f.ctx, f.deps.recordChange)
 	result.RemovedCount += removed
+	result.Changes = append(result.Changes, removedChanges...)
 	if err != nil {
 		return err
 	}

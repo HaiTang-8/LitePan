@@ -90,6 +90,17 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 				issues = append(issues, ValidationIssue{Level: "error", Message: "请选择 Emby/Jellyfin 媒体库", ActionIndex: index, ActionType: action.Type})
 				continue
 			}
+			if action.Type == domain.AutomationActionEmbyRefresh {
+				refreshParams := parseEmbyRefreshActionParams(action.Params)
+				if refreshParams.invalidScanMode {
+					issues = append(issues, ValidationIssue{Level: "error", Message: "Emby/Jellyfin 扫描方式无效", ActionIndex: index, ActionType: action.Type})
+					continue
+				}
+				if refreshParams.invalidFallbackMode {
+					issues = append(issues, ValidationIssue{Level: "error", Message: "Emby/Jellyfin 增量降级策略无效", ActionIndex: index, ActionType: action.Type})
+					continue
+				}
+			}
 			if s.emby == nil || !s.hasEmbyConfig(params.configID) {
 				issues = append(issues, ValidationIssue{Level: "error", Message: "所选 Emby/Jellyfin 配置不存在", ActionIndex: index, ActionType: action.Type})
 			}

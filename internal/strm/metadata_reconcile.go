@@ -67,6 +67,7 @@ type metadataSyncResult struct {
 	Downloaded int64
 	Uploaded   int64
 	Deleted    int64
+	Changes    []PathChange
 }
 
 type metadataSyncMutationKey struct{}
@@ -165,6 +166,9 @@ func syncMetadata(ctx context.Context, req metadataSyncRequest) (metadataSyncRes
 			failures:     req.Failures,
 			onProgress:   req.OnProgress,
 			recordChange: req.recordChange,
+			onChange: func(ch PathChange) {
+				result.Changes = appendPathChange(result.Changes, ch.RelPath, req.OutputFolder, ch.UpdateType, ch.IsDir)
+			},
 		}
 		result.Downloaded, err = syncer.syncFiles(ctx, req.AccountID, req.Root, plan.downloads)
 		if err != nil {
@@ -172,16 +176,19 @@ func syncMetadata(ctx context.Context, req metadataSyncRequest) (metadataSyncRes
 		}
 	}
 
+	recordDeleted := func(relPath string) {
+		result.Changes = appendPathChange(result.Changes, relPath, req.OutputFolder, PathChangeDeleted, false)
+	}
 	switch normalizeMetadataSyncMode(req.Mode) {
 	case MetadataSyncCloudPrimary:
 		if len(pendingMetadataItems(req.Root, plan.downloads, nil)) > 0 {
 			return result, nil
 		}
-		result.Deleted, err = deleteLocalMetadata(ctx, req.Root, plan.deletes, req.Failures, req.OnProgress, req.recordChange, "云端优先，网盘未找到对应元数据")
+		result.Deleted, err = deleteLocalMetadata(ctx, req.Root, plan.deletes, req.Failures, req.OnProgress, req.recordChange, "云端优先，网盘未找到对应元数据", recordDeleted)
 	case MetadataSyncBidirectional:
 		result.Uploaded, err = uploadLocalMetadata(ctx, req.AccountID, plan.uploads, req.Files, req.Failures, req.OnProgress, req.recordChange)
 		if err == nil {
-			result.Deleted, err = deleteLocalMetadata(ctx, req.Root, plan.staleSubdirSidecars, req.Failures, req.OnProgress, req.recordChange, "清理失去对应 STRM 的子目录附件")
+			result.Deleted, err = deleteLocalMetadata(ctx, req.Root, plan.staleSubdirSidecars, req.Failures, req.OnProgress, req.recordChange, "清理失去对应 STRM 的子目录附件", recordDeleted)
 			if err == nil && result.Deleted < int64(len(plan.staleSubdirSidecars)) {
 				// 保留旧 STRM，重试时仍可确认附件归属。
 				err = fmt.Errorf("部分过期子目录元数据未能清理，已保留关联 STRM")
@@ -352,6 +359,7 @@ func deleteLocalMetadata(
 	progress ScanProgressReporter,
 	record scanChangeRecorder,
 	reason string,
+	onDeleted func(string),
 ) (int64, error) {
 	if len(items) == 0 {
 		return 0, nil
@@ -377,6 +385,9 @@ func deleteLocalMetadata(
 		} else if err := root.Remove(item.relPath); err == nil {
 			record.add(domain.StrmRunRemoved, "metadata", item.relPath, reason)
 			deleted++
+			if onDeleted != nil {
+				onDeleted(item.relPath)
+			}
 		} else if os.IsNotExist(err) {
 			deleted++
 		} else {

@@ -200,18 +200,26 @@ func (p scanCleanupPlan) protectReason() string {
 }
 
 func (p scanCleanupPlan) apply(ctx context.Context, record scanChangeRecorder) (int64, error) {
+	removed, _, err := p.applyWithChanges(ctx, record)
+	return removed, err
+}
+
+func (p scanCleanupPlan) applyWithChanges(ctx context.Context, record scanChangeRecorder) (int64, []PathChange, error) {
 	if len(p.stale) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	root, err := os.OpenRoot(p.root)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer root.Close()
+	folderSlash := normalizeChangeRelPath(p.folder)
 	var removed int64
+	removedFiles := make(map[string]struct{})
+	removedDirs := make(map[string]struct{})
 	for rel, scope := range p.stale {
 		if err := ctx.Err(); err != nil {
-			return removed, err
+			return removed, finalizeCleanupChanges(folderSlash, removedFiles, removedDirs), err
 		}
 		path := filepath.Join(p.root, filepath.FromSlash(rel))
 		if !p.owns(path) {
@@ -221,12 +229,15 @@ func (p scanCleanupPlan) apply(ctx context.Context, record scanChangeRecorder) (
 		deleted, err := removeStaleStrmAndSameStemSidecars(root, rel, record)
 		if deleted {
 			removed++
+			if fileSlash := normalizeChangeRelPath(rel); fileSlash != "" {
+				removedFiles[fileSlash] = struct{}{}
+			}
 		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return removed, err
+			return removed, finalizeCleanupChanges(folderSlash, removedFiles, removedDirs), err
 		}
 		parent := filepath.Dir(rel)
 		for dir := parent; dir != "."; dir = filepath.Dir(dir) {
@@ -235,7 +246,7 @@ func (p scanCleanupPlan) apply(ctx context.Context, record scanChangeRecorder) (
 			}
 			cleared, err := clearUnusedMediaDirectory(root, dir, record)
 			if err != nil {
-				return removed, err
+				return removed, finalizeCleanupChanges(folderSlash, removedFiles, removedDirs), err
 			}
 			if !cleared || dir == p.folder {
 				break
@@ -245,12 +256,59 @@ func (p scanCleanupPlan) apply(ctx context.Context, record scanChangeRecorder) (
 			} else if !os.IsNotExist(err) {
 				break
 			}
+			if dirSlash := normalizeChangeRelPath(dir); dirSlash != "" {
+				removedDirs[dirSlash] = struct{}{}
+			}
 			if dir == scope {
 				break
 			}
 		}
 	}
-	return removed, nil
+	return removed, finalizeCleanupChanges(folderSlash, removedFiles, removedDirs), nil
+}
+
+func finalizeCleanupChanges(folderSlash string, removedFiles, removedDirs map[string]struct{}) []PathChange {
+	if len(removedFiles) == 0 && len(removedDirs) == 0 {
+		return nil
+	}
+	hasRemovedAncestor := func(p string) bool {
+		for cur := normalizeChangeRelPath(filepath.Dir(filepath.FromSlash(p))); cur != "" && cur != p; {
+			if _, ok := removedDirs[cur]; ok {
+				return true
+			}
+			next := normalizeChangeRelPath(filepath.Dir(filepath.FromSlash(cur)))
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+		return false
+	}
+
+	var changes []PathChange
+	survivingParents := make(map[string]struct{})
+	for dir := range removedDirs {
+		if hasRemovedAncestor(dir) {
+			continue
+		}
+		changes = appendPathChange(changes, dir, folderSlash, PathChangeDeleted, true)
+		parent := normalizeChangeRelPath(filepath.Dir(filepath.FromSlash(dir)))
+		if parent != "" && parent != folderSlash && strings.HasPrefix(parent, folderSlash+"/") {
+			if _, alsoRemoved := removedDirs[parent]; !alsoRemoved && !hasRemovedAncestor(parent) {
+				survivingParents[parent] = struct{}{}
+			}
+		}
+	}
+	for parent := range survivingParents {
+		changes = appendPathChange(changes, parent, folderSlash, PathChangeModified, true)
+	}
+	for file := range removedFiles {
+		if hasRemovedAncestor(file) {
+			continue
+		}
+		changes = appendPathChange(changes, file, folderSlash, PathChangeDeleted, false)
+	}
+	return changes
 }
 
 // 目录只剩共用附件或刮削标记时可清理。

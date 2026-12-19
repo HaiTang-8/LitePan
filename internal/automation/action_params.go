@@ -86,6 +86,43 @@ func parseEmbyActionParams(params map[string]any) embyActionParams {
 	}
 }
 
+type embyRefreshActionParams struct {
+	embyActionParams
+	scanMode            string
+	fallbackMode        string
+	invalidScanMode     bool
+	invalidFallbackMode bool
+}
+
+func parseEmbyRefreshActionParams(params map[string]any) embyRefreshActionParams {
+	base := parseEmbyActionParams(params)
+	scanMode := strings.TrimSpace(anyString(params["scan_mode"]))
+	invalidScanMode := false
+	switch scanMode {
+	case "":
+		scanMode = "full"
+	case "full", "incremental":
+	default:
+		invalidScanMode = true
+	}
+	fallbackMode := strings.TrimSpace(anyString(params["fallback_mode"]))
+	invalidFallbackMode := false
+	switch fallbackMode {
+	case "":
+		fallbackMode = "scan"
+	case "scan", "skip":
+	default:
+		invalidFallbackMode = true
+	}
+	return embyRefreshActionParams{
+		embyActionParams:    base,
+		scanMode:            scanMode,
+		fallbackMode:        fallbackMode,
+		invalidScanMode:     invalidScanMode,
+		invalidFallbackMode: invalidFallbackMode,
+	}
+}
+
 type fnosLibraryActionParams struct {
 	libraryID   string
 	libraryName string

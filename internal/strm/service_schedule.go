@@ -236,6 +236,21 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 		if err := s.finalizeScanPersist(task.ID, patch); err != nil {
 			s.log.Warn("更新 STRM 扫描状态失败", "task_id", task.ID, "err", err)
 		}
+		if err == nil {
+			s.mu.Lock()
+			if s.lastScanChanges == nil {
+				s.lastScanChanges = make(map[int64]ScanChangeReport)
+			}
+			s.nextScanChangeSeq++
+			s.lastScanChanges[task.ID] = ScanChangeReport{
+				Seq:        s.nextScanChangeSeq,
+				TaskID:     task.ID,
+				TaskRelDir: normalizeChangeRelPath(TaskRelDir(task.GroupDir, task.OutputFolder)),
+				FinishedAt: patch.LastScan,
+				Changes:    clonePathChanges(result.Changes),
+			}
+			s.mu.Unlock()
+		}
 		if err == nil || errors.Is(err, context.Canceled) {
 			s.notifyScanFailures(task, result.Failures)
 			if err == nil && result.Protected {
