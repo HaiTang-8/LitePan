@@ -75,6 +75,7 @@ const form = reactive({
 const keyTypeOptions = [
   { value: "task", label: "任务执行" },
   { value: "readonly", label: "只读查询" },
+  { value: "offline", label: "离线下载" },
 ];
 
 const statusOptions = [
@@ -102,45 +103,103 @@ watchEffect(() => {
   });
 });
 
-function keyTypeLabel(type: string): string {
-  return type === "readonly" ? "只读查询" : "任务执行";
+interface KeyCapabilityRow {
+  label: string;
+  description: string;
+  endpoint: string;
 }
 
-const capabilityTitle = computed(() =>
-  form.key_type === "readonly" ? "读取能力" : "任务能力",
-);
-const capabilityRows = computed(() =>
-  form.key_type === "readonly"
-    ? [
-        {
-          label: "查看账号列表",
-          description: "读取当前启用的网盘账号",
-          endpoint: "GET /api/open/accounts",
-        },
-        {
-          label: "浏览目录与文件",
-          description: "按账号和目录查询文件列表",
-          endpoint: "GET /api/open/files/list",
-        },
-        {
-          label: "读取文件详情",
-          description: "查询单个文件或目录信息",
-          endpoint: "GET /api/open/files/info",
-        },
-      ]
-    : [
-        {
-          label: "触发自动联动",
-          description: "通过 Webhook 事件启动自动化流程",
-          endpoint: "POST /api/open/automation/events",
-        },
-      ],
-);
-const capabilityNote = computed(() =>
-  form.key_type === "readonly"
-    ? "只读查询对全部启用账号生效；不包含新建、修改、移动、删除或上传能力。"
-    : "任务执行秘钥不包含账号文件读写权限；具体可用事件由自动联动配置决定。",
-);
+interface KeyCapabilityMeta {
+  label: string;
+  badgeTone: "warning" | "success" | "info";
+  title: string;
+  rows: KeyCapabilityRow[];
+  note: string;
+}
+
+const KEY_CAPABILITIES: Record<string, KeyCapabilityMeta> = {
+  task: {
+    label: "任务执行",
+    badgeTone: "warning",
+    title: "任务能力",
+    rows: [
+      {
+        label: "触发自动联动",
+        description: "通过 Webhook 事件启动自动化流程",
+        endpoint: "POST /api/open/automation/events",
+      },
+    ],
+    note: "任务执行秘钥不包含账号文件读写权限；具体可用事件由自动联动配置决定。",
+  },
+  readonly: {
+    label: "只读查询",
+    badgeTone: "success",
+    title: "读取能力",
+    rows: [
+      {
+        label: "查看账号列表",
+        description: "读取当前启用的网盘账号",
+        endpoint: "GET /api/open/accounts",
+      },
+      {
+        label: "浏览目录与文件",
+        description: "按账号和目录查询文件列表",
+        endpoint: "GET /api/open/files/list",
+      },
+      {
+        label: "读取文件详情",
+        description: "查询单个文件或目录信息",
+        endpoint: "GET /api/open/files/info",
+      },
+    ],
+    note: "只读查询对全部启用账号生效；不包含新建、修改、移动、删除或上传能力。",
+  },
+  offline: {
+    label: "离线下载",
+    badgeTone: "info",
+    title: "离线下载能力",
+    rows: [
+      {
+        label: "查看账号与离线能力",
+        description: "读取启用账号及其原生与内置离线下载能力",
+        endpoint: "GET /api/open/offline-download/accounts",
+      },
+      {
+        label: "浏览与新建保存目录",
+        description: "查看网盘目录并创建离线下载目标子目录",
+        endpoint: "GET /api/open/files/list · POST /api/open/offline-download/folders",
+      },
+      {
+        label: "提交链接与 BT 种子",
+        description: "提交链接/磁力任务及解析并提交 .torrent 种子",
+        endpoint: "POST /api/open/offline-download/urls · /torrent/*",
+      },
+      {
+        label: "管理离线下载任务",
+        description: "查询、节流刷新、删除与批量删除离线任务",
+        endpoint: "GET/POST/DELETE /api/open/offline-download/tasks*",
+      },
+    ],
+    note: "离线下载秘钥仅限浏览目录、新建保存目录与管理离线下载任务；不含删除、移动、重命名或上传网盘文件权限，且无法触发自动联动 Webhook。",
+  },
+};
+
+function keyCapabilityMeta(type: string): KeyCapabilityMeta {
+  return KEY_CAPABILITIES[type] ?? KEY_CAPABILITIES.task;
+}
+
+function keyTypeLabel(type: string): string {
+  return keyCapabilityMeta(type).label;
+}
+
+function keyTypeBadgeTone(type: string): "warning" | "success" | "info" {
+  return keyCapabilityMeta(type).badgeTone;
+}
+
+const currentCapability = computed(() => keyCapabilityMeta(form.key_type));
+const capabilityTitle = computed(() => currentCapability.value.title);
+const capabilityRows = computed(() => currentCapability.value.rows);
+const capabilityNote = computed(() => currentCapability.value.note);
 
 function csvEscape(value: unknown): string {
   const text = String(value ?? "");
@@ -330,7 +389,7 @@ defineExpose({ openCreate });
 <template>
   <SettingsCard title="秘钥列表" :accent="props.accent">
     <p class="api-keys__meta">
-      STRM 媒体访问 Key 为系统内置播放鉴权令牌；普通秘钥供后续自动联动 Webhook 等外部调用。
+      STRM 媒体访问 Key 为系统内置播放鉴权令牌；普通秘钥供自动联动 Webhook、只读查询与离线下载等外部调用。
       <span class="api-keys__meta-count">普通秘钥 {{ keyCount }}/{{ maxKeys }}</span>
     </p>
 
@@ -393,7 +452,7 @@ defineExpose({ openCreate });
               </div>
             </td>
             <td><code class="api-keys__token">{{ key.key_preview }}</code></td>
-            <td><AppBadge tone="warning">{{ keyTypeLabel(key.key_type) }}</AppBadge></td>
+            <td><AppBadge :tone="keyTypeBadgeTone(key.key_type)">{{ keyTypeLabel(key.key_type) }}</AppBadge></td>
             <td>
               <AppBadge :tone="key.status === 'active' ? 'success' : 'neutral'">
                 {{ key.status === "active" ? "启用" : "已禁用" }}
@@ -781,6 +840,10 @@ defineExpose({ openCreate });
 }
 
 .api-keys__cap-watermark--readonly {
+  opacity: 0.16;
+}
+
+.api-keys__cap-watermark--offline {
   opacity: 0.16;
 }
 

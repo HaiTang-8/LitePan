@@ -1729,3 +1729,158 @@ func TestDisplayNameForThunder(t *testing.T) {
 		t.Fatalf("thunder 显示名错误: %q", got)
 	}
 }
+
+func TestGetAndDeleteWithOptions(t *testing.T) {
+	ctx := context.Background()
+	drv := &offlineTestDriver{
+		addResults: []driver.OfflineAddResult{
+			{Source: "https://example.com/a.mkv", InfoHash: "hash-a", Success: true},
+			{Source: "https://example.com/b.mkv", InfoHash: "hash-b", Success: true},
+		},
+	}
+	repo := newOfflineTaskRepo()
+	svc := New(Options{
+		Exec:     driverexec.New(offlineTestProvider{drv: drv}, nil),
+		Accounts: offlineAccountRepo{account: &domain.Account{ID: 7, Name: "测试盘", DriverType: "offline-test"}},
+		Repo:     repo,
+	})
+
+	created, err := svc.AddURLs(ctx, AddURLParams{
+		AccountID: 7,
+		URLs:      []string{"https://example.com/a.mkv", "https://example.com/b.mkv"},
+	})
+	if err != nil || len(created) != 2 {
+		t.Fatalf("创建任务失败: tasks=%#v err=%v", created, err)
+	}
+
+	got, err := svc.Get(ctx, created[0].TaskID)
+	if err != nil || got.TaskID != created[0].TaskID || got.InfoHash != "hash-a" {
+		t.Fatalf("Get 命中异常: got=%#v err=%v", got, err)
+	}
+	got.Name = "mutated"
+	again, err := svc.Get(ctx, created[0].TaskID)
+	if err != nil || again.Name == "mutated" {
+		t.Fatalf("Get 应返回独立副本: %#v", again)
+	}
+	if _, err := svc.Get(ctx, "missing-id"); err == nil {
+		t.Fatal("不存在的任务应返回 NOT_FOUND")
+	} else if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeNotFound {
+		t.Fatalf("期望 NOT_FOUND，实际: %v", err)
+	}
+
+	if err := svc.DeleteWithOptions(ctx, created[0].TaskID, false); err != nil {
+		t.Fatalf("DeleteWithOptions(false) 失败: %v", err)
+	}
+	if err := svc.DeleteWithOptions(ctx, created[1].TaskID, true); err != nil {
+		t.Fatalf("DeleteWithOptions(true) 失败: %v", err)
+	}
+	if len(drv.deleteCalls) != 2 {
+		t.Fatalf("远端删除调用次数异常: %#v", drv.deleteCalls)
+	}
+	if drv.deleteCalls[0].ref.InfoHash != "hash-a" || drv.deleteCalls[0].deleteSourceFile {
+		t.Fatalf("首次删除参数不符: %#v", drv.deleteCalls[0])
+	}
+	if drv.deleteCalls[1].ref.InfoHash != "hash-b" || !drv.deleteCalls[1].deleteSourceFile {
+		t.Fatalf("二次删除未透传 deleteSourceFile=true: %#v", drv.deleteCalls[1])
+	}
+}
+
+func TestBatchDeleteWithOptionsPartialFailure(t *testing.T) {
+	ctx := context.Background()
+	drv := &offlineTestDriver{
+		addResults: []driver.OfflineAddResult{
+			{Source: "https://example.com/1.mkv", InfoHash: "hash-1", Success: true},
+			{Source: "https://example.com/2.mkv", InfoHash: "hash-2", Success: true},
+		},
+	}
+	svc := New(Options{
+		Exec:     driverexec.New(offlineTestProvider{drv: drv}, nil),
+		Accounts: offlineAccountRepo{account: &domain.Account{ID: 7, Name: "测试盘", DriverType: "offline-test"}},
+		Repo:     newOfflineTaskRepo(),
+	})
+
+	created, err := svc.AddURLs(ctx, AddURLParams{
+		AccountID: 7,
+		URLs:      []string{"https://example.com/1.mkv", "https://example.com/2.mkv"},
+	})
+	if err != nil || len(created) != 2 {
+		t.Fatalf("创建任务失败: tasks=%#v err=%v", created, err)
+	}
+
+	res := svc.BatchDeleteWithOptions(ctx, []string{
+		created[0].TaskID,
+		"non-existent",
+		created[0].TaskID, // 重复去重
+		created[1].TaskID,
+	}, true)
+	if len(res.DeletedTaskIDs) != 2 {
+		t.Fatalf("应成功删除 2 条任务: %#v", res)
+	}
+	if len(res.FailedTaskIDs) != 1 || res.FailedTaskIDs[0] != "non-existent" || res.FailedMessages["non-existent"] == "" {
+		t.Fatalf("部分失败结果异常: %#v", res)
+	}
+	if len(drv.deleteCalls) != 2 || !drv.deleteCalls[0].deleteSourceFile || !drv.deleteCalls[1].deleteSourceFile {
+		t.Fatalf("批量删除未透传 deleteSourceFile=true: %#v", drv.deleteCalls)
+	}
+}
+
+func TestFailedDuplicateAddURLDoesNotDeleteRemoteTask(t *testing.T) {
+	ctx := context.Background()
+	drv := &offlineTestDriver{
+		addResults: []driver.OfflineAddResult{
+			{
+				Source:         "https://example.com/existing.mkv",
+				ProviderTaskID: "remote-existing-id",
+				InfoHash:       "existing-hash-001",
+				Success:        false,
+				Message:        "离线任务已存在",
+			},
+		},
+	}
+	svc := New(Options{
+		Exec:     driverexec.New(offlineTestProvider{drv: drv}, nil),
+		Accounts: offlineAccountRepo{account: &domain.Account{ID: 7, Name: "115", DriverType: "115_Open"}},
+		Repo:     newOfflineTaskRepo(),
+	})
+
+	created, err := svc.AddURLs(ctx, AddURLParams{
+		AccountID: 7,
+		URLs:      []string{"https://example.com/existing.mkv"},
+	})
+	if err != nil || len(created) != 1 {
+		t.Fatalf("创建失败任务异常: tasks=%#v err=%v", created, err)
+	}
+	if created[0].Status != driver.OfflineStatusFailed || created[0].InfoHash != "" || created[0].ProviderTaskID != "" || created[0].RemoteDelete {
+		t.Fatalf("创建即失败的记录不得保留远端引用或 RemoteDelete: %#v", created[0])
+	}
+	if err := svc.DeleteWithOptions(ctx, created[0].TaskID, true); err != nil {
+		t.Fatalf("删除失败记录不应报错: %v", err)
+	}
+	if len(drv.deleteCalls) != 0 {
+		t.Fatalf("删除失败记录不应触发远端删除，实际调用: %#v", drv.deleteCalls)
+	}
+}
+
+type nonNativeOfflineDriver struct{}
+
+func (*nonNativeOfflineDriver) Config() driver.Config                                         { return driver.Config{Name: "plain"} }
+func (*nonNativeOfflineDriver) GetAddition() any                                              { return &struct{}{} }
+func (*nonNativeOfflineDriver) Init(context.Context) error                                    { return nil }
+func (*nonNativeOfflineDriver) Drop(context.Context) error                                    { return nil }
+func (*nonNativeOfflineDriver) Ping(context.Context) error                                    { return nil }
+func (*nonNativeOfflineDriver) ListFiles(context.Context, string) ([]domain.FileItem, error)  { return nil, nil }
+func (*nonNativeOfflineDriver) GetFileInfo(context.Context, string) (*domain.FileItem, error) { return nil, nil }
+
+func TestCapabilitiesBuiltinOnlyAllowsRootTarget(t *testing.T) {
+	svc := New(Options{
+		Exec:     driverexec.New(offlineTestProvider{drv: &nonNativeOfflineDriver{}}, nil),
+		Accounts: offlineAccountRepo{account: &domain.Account{ID: 8, Name: "本地", DriverType: "LocalFs"}},
+	})
+	cap, err := svc.Capabilities(context.Background(), 8)
+	if err != nil {
+		t.Fatalf("获取能力失败: %v", err)
+	}
+	if cap.SupportsURLs || cap.SupportsTorrent || !cap.BuiltinEnabled || !cap.RootTargetAllowed {
+		t.Fatalf("非原生离线驱动在内置模式下应允许根目录: %#v", cap)
+	}
+}

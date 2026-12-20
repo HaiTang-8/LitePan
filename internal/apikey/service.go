@@ -228,7 +228,7 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	return s.repo.Delete(ctx, id)
 }
 
-func (s *Service) validateType(ctx context.Context, raw, keyType string) (*domain.ApiKey, error) {
+func (s *Service) validateTypes(ctx context.Context, raw string, allowed ...string) (*domain.ApiKey, error) {
 	if s == nil || s.repo == nil {
 		return nil, domain.Errf(domain.CodeInternal)
 	}
@@ -247,29 +247,48 @@ func (s *Service) validateType(ctx context.Context, raw, keyType string) (*domai
 	if !row.ExpiresAt.IsZero() && !row.ExpiresAt.After(now) {
 		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 已过期")
 	}
-	if row.KeyType != keyType {
+	matched := false
+	for _, keyType := range allowed {
+		if row.KeyType == keyType {
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 权限不足")
 	}
 	_ = s.repo.TouchLastUsed(ctx, row.ID, now)
 	return row, nil
 }
 
-func (s *Service) ValidateTask(ctx context.Context, raw string) (*domain.ApiKey, error) {
-	if !strings.HasPrefix(strings.TrimSpace(raw), PrefixAPI) {
-		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 类型不支持")
-	}
-	return s.validateType(ctx, raw, domain.ApiKeyTypeTask)
-}
-
-func (s *Service) ValidateReadonly(ctx context.Context, raw string) error {
+func (s *Service) validateOpenAPIKey(ctx context.Context, raw string, allowed ...string) error {
 	if !strings.HasPrefix(strings.TrimSpace(raw), PrefixAPI) {
 		return domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的 API Key")
 	}
-	_, err := s.validateType(ctx, raw, domain.ApiKeyTypeReadonly)
+	_, err := s.validateTypes(ctx, raw, allowed...)
 	if ae, ok := domain.AsAppError(err); ok && ae.Code == domain.CodeNotFound {
 		return domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的 API Key")
 	}
 	return err
+}
+
+func (s *Service) ValidateTask(ctx context.Context, raw string) (*domain.ApiKey, error) {
+	if !strings.HasPrefix(strings.TrimSpace(raw), PrefixAPI) {
+		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 类型不支持")
+	}
+	return s.validateTypes(ctx, raw, domain.ApiKeyTypeTask)
+}
+
+func (s *Service) ValidateReadonly(ctx context.Context, raw string) error {
+	return s.validateOpenAPIKey(ctx, raw, domain.ApiKeyTypeReadonly)
+}
+
+func (s *Service) ValidateOffline(ctx context.Context, raw string) error {
+	return s.validateOpenAPIKey(ctx, raw, domain.ApiKeyTypeOffline)
+}
+
+func (s *Service) ValidateReadAccess(ctx context.Context, raw string) error {
+	return s.validateOpenAPIKey(ctx, raw, domain.ApiKeyTypeReadonly, domain.ApiKeyTypeOffline)
 }
 
 type RotateStrmResult struct {
@@ -395,10 +414,12 @@ func normalizeKeyType(value string) (string, error) {
 	if keyType == "" {
 		keyType = domain.ApiKeyTypeTask
 	}
-	if keyType != domain.ApiKeyTypeTask && keyType != domain.ApiKeyTypeReadonly {
+	switch keyType {
+	case domain.ApiKeyTypeTask, domain.ApiKeyTypeReadonly, domain.ApiKeyTypeOffline:
+		return keyType, nil
+	default:
 		return "", errMsg("Key 类型不支持")
 	}
-	return keyType, nil
 }
 
 func normalizeStatus(value string) (string, error) {

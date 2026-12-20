@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+const KEY_SEAL_MAP: Record<string, { label: string; tone: string }> = {
+  task: { label: "执行", tone: "task" },
+  readonly: { label: "只读", tone: "readonly" },
+  offline: { label: "离线", tone: "offline" },
+};
+
 const props = defineProps<{ type: string }>();
-const label = computed(() => (props.type === "readonly" ? "只读" : "执行"));
-const tone = computed(() => (props.type === "readonly" ? "readonly" : "task"));
+const seal = computed(() => KEY_SEAL_MAP[props.type] ?? KEY_SEAL_MAP.task);
+const label = computed(() => seal.value.label);
+const tone = computed(() => seal.value.tone);
 </script>
 
 <template>
@@ -42,6 +49,10 @@ const tone = computed(() => (props.type === "readonly" ? "readonly" : "task"));
 
 .api-key-seal--readonly {
   color: var(--success);
+}
+
+.api-key-seal--offline {
+  color: var(--info);
 }
 
 .api-key-seal__edge {

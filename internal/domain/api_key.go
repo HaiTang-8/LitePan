@@ -8,6 +8,7 @@ import (
 const (
 	ApiKeyTypeTask     = "task"
 	ApiKeyTypeReadonly = "readonly"
+	ApiKeyTypeOffline  = "offline"
 
 	ApiKeyStatusActive   = "active"
 	ApiKeyStatusDisabled = "disabled"

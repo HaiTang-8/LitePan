@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -24,24 +25,36 @@ func apiKeyAuthHeader(r *http.Request) string {
 	return ""
 }
 
-func (h *Handler) requireReadonlyKey(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		key, err := apikey.ParseBearerHeader(apiKeyAuthHeader(r))
-		if err == nil {
-			err = h.apiKeys.ValidateReadonly(r.Context(), key)
-		} else {
-			err = domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的 API Key")
-		}
-		if err != nil {
-			if ae, ok := domain.AsAppError(err); ok && ae.Code == domain.CodeAdminAuthRequired {
-				w.Header().Set("WWW-Authenticate", "Bearer")
+func (h *Handler) requireAPIKey(validate func(context.Context, string) error) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if h.apiKeys == nil {
+				writeErr(w, domain.Errf(domain.CodeNotImplement))
+				return
 			}
-			writeErr(w, err)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+			key, err := apikey.ParseBearerHeader(apiKeyAuthHeader(r))
+			if err == nil {
+				err = validate(r.Context(), key)
+			} else {
+				err = domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的 API Key")
+			}
+			if err != nil {
+				if ae, ok := domain.AsAppError(err); ok && ae.Code == domain.CodeAdminAuthRequired {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+				}
+				writeErr(w, err)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (h *Handler) requireReadonlyKey(next http.Handler) http.Handler {
+	return h.requireAPIKey(func(ctx context.Context, key string) error {
+		return h.apiKeys.ValidateReadAccess(ctx, key)
+	})(next)
 }
 
 func (h *Handler) openAccounts(w http.ResponseWriter, r *http.Request) {

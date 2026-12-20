@@ -130,13 +130,14 @@ func (s *Service) Capabilities(ctx context.Context, accountID int64) (Capabiliti
 	if err != nil {
 		return Capabilities{}, err
 	}
+	rootTargetAllowed := cap.RootTargetAllowed || (!cap.SupportsURLs && !cap.SupportsTorrent)
 	return Capabilities{
 		Supported:              true,
 		SupportsURLs:           cap.SupportsURLs,
 		SupportsBatchURLs:      cap.SupportsBatchURLs,
 		SupportsTorrent:        cap.SupportsTorrent,
 		URLSchemes:             append([]string(nil), cap.URLSchemes...),
-		RootTargetAllowed:      cap.RootTargetAllowed,
+		RootTargetAllowed:      rootTargetAllowed,
 		RemoteDelete:           cap.RemoteDelete,
 		BuiltinEnabled:         true,
 		BuiltinSupportsURLs:    true,
@@ -230,6 +231,14 @@ func (s *Service) AddURLs(ctx context.Context, p AddURLParams) ([]Task, error) {
 		} else if message == "" {
 			message = "已提交到网盘"
 		}
+		providerTaskID := result.ProviderTaskID
+		infoHash := result.InfoHash
+		remoteDelete := cap.RemoteDelete
+		if !result.Success {
+			providerTaskID = ""
+			infoHash = ""
+			remoteDelete = false
+		}
 		task := Task{
 			TaskID:            newID(),
 			AccountID:         p.AccountID,
@@ -239,14 +248,14 @@ func (s *Service) AddURLs(ctx context.Context, p AddURLParams) ([]Task, error) {
 			SourceKind:        SourceURL,
 			Source:            source,
 			Name:              strutil.FirstNonEmpty(result.Name, displayNameForURL(source)),
-			ProviderTaskID:    result.ProviderTaskID,
-			InfoHash:          result.InfoHash,
+			ProviderTaskID:    providerTaskID,
+			InfoHash:          infoHash,
 			TargetParentID:    p.TargetParentID,
 			TargetDisplayPath: normalizeDisplayPath(p.TargetDisplayPath),
 			Status:            status,
 			Message:           message,
 			Error:             errText,
-			RemoteDelete:      cap.RemoteDelete,
+			RemoteDelete:      remoteDelete,
 			CreatedAt:         timeutil.UnixFloat(now),
 			UpdatedAt:         timeutil.UnixFloat(now),
 		}
@@ -389,15 +398,43 @@ func (s *Service) List(ctx context.Context, accountID int64, refresh bool) ([]Ta
 		out = append(out, *task)
 	}
 	s.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].TaskID > out[j].TaskID
+	})
 	return out, nil
 }
 
+func (s *Service) Get(_ context.Context, taskID string) (*Task, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, domain.Errorf(domain.CodeNotFound, "离线下载任务不存在")
+	}
+	s.mu.Lock()
+	task, ok := s.tasks[taskID]
+	var copy Task
+	if ok {
+		copy = cloneTask(task)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return nil, domain.Errorf(domain.CodeNotFound, "离线下载任务不存在")
+	}
+	return &copy, nil
+}
+
 func (s *Service) Delete(ctx context.Context, taskID string) error {
+	return s.DeleteWithOptions(ctx, taskID, false)
+}
+
+func (s *Service) DeleteWithOptions(ctx context.Context, taskID string, deleteSourceFile bool) error {
+	taskID = strings.TrimSpace(taskID)
 	s.mu.Lock()
 	task, ok := s.tasks[taskID]
 	if ok {
-		copy := *task
+		copy := cloneTask(task)
 		task = &copy
 	}
 	s.mu.Unlock()
@@ -411,7 +448,7 @@ func (s *Service) Delete(ctx context.Context, taskID string) error {
 		s.mu.Lock()
 		current, exists := s.tasks[taskID]
 		if exists {
-			copy := *current
+			copy := cloneTask(current)
 			task = &copy
 		}
 		s.mu.Unlock()
@@ -442,7 +479,7 @@ func (s *Service) Delete(ctx context.Context, taskID string) error {
 			if err != nil {
 				return err
 			}
-			return d.DeleteOfflineTask(ctx, task.ref(), false)
+			return d.DeleteOfflineTask(ctx, task.ref(), deleteSourceFile)
 		})
 		if err != nil {
 			return err
@@ -461,6 +498,10 @@ func (s *Service) Delete(ctx context.Context, taskID string) error {
 }
 
 func (s *Service) BatchDelete(ctx context.Context, taskIDs []string) BatchDeleteResult {
+	return s.BatchDeleteWithOptions(ctx, taskIDs, false)
+}
+
+func (s *Service) BatchDeleteWithOptions(ctx context.Context, taskIDs []string, deleteSourceFile bool) BatchDeleteResult {
 	result := BatchDeleteResult{
 		DeletedTaskIDs: make([]string, 0, len(taskIDs)),
 		FailedTaskIDs:  make([]string, 0),
@@ -476,7 +517,7 @@ func (s *Service) BatchDelete(ctx context.Context, taskIDs []string) BatchDelete
 			continue
 		}
 		seen[id] = struct{}{}
-		if err := s.Delete(ctx, id); err != nil {
+		if err := s.DeleteWithOptions(ctx, id, deleteSourceFile); err != nil {
 			result.FailedTaskIDs = append(result.FailedTaskIDs, id)
 			result.FailedMessages[id] = err.Error()
 			continue
@@ -484,6 +525,15 @@ func (s *Service) BatchDelete(ctx context.Context, taskIDs []string) BatchDelete
 		result.DeletedTaskIDs = append(result.DeletedTaskIDs, id)
 	}
 	return result
+}
+
+func cloneTask(task *Task) Task {
+	copy := *task
+	if task.MagnetDiagnostics != nil {
+		diag := *task.MagnetDiagnostics
+		copy.MagnetDiagnostics = &diag
+	}
+	return copy
 }
 
 func (s *Service) RemoveTasksByAccount(ctx context.Context, accountID int64) (int64, error) {
