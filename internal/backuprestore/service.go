@@ -442,6 +442,15 @@ func (s *Service) prepareStagedDatabase(ctx context.Context, scope, stageDir str
 		} else {
 			values["admin_session_generation"] = randomHex(16)
 		}
+		targetExposed, hasTargetExposed, err := s.configs.Get(ctx, "webdav_exposed_accounts")
+		if err != nil {
+			return domain.Wrap(domain.CodeInternal, err)
+		}
+		if hasTargetExposed {
+			values["webdav_exposed_accounts"] = targetExposed
+		} else {
+			delete(values, "webdav_exposed_accounts")
+		}
 		if err := staged.ReplaceConfigs(ctx, nil, values); err != nil {
 			return domain.Wrap(domain.CodeInternal, err)
 		}

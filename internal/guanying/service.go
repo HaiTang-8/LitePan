@@ -46,6 +46,7 @@ const (
 
 type Options struct {
 	Settings     *settings.Service
+	Configs      domain.ConfigRepository
 	StrmDir      string
 	ListAccounts func(ctx context.Context) ([]*domain.Account, error)
 	Log          *slog.Logger
@@ -53,6 +54,7 @@ type Options struct {
 
 type Service struct {
 	settings     *settings.Service
+	configs      domain.ConfigRepository
 	strmDir      string
 	listAccounts func(ctx context.Context) ([]*domain.Account, error)
 	log          *slog.Logger
@@ -140,8 +142,9 @@ type storagesEnvelope struct {
 }
 
 type webhookRefreshPayload struct {
-	StorageID int64    `json:"storage_id,omitempty"`
-	Paths     []string `json:"paths,omitempty"`
+	StorageID          int64    `json:"storage_id,omitempty"`
+	Paths              []string `json:"paths,omitempty"`
+	DirectStoragePaths *bool    `json:"direct_storage_paths,omitempty"`
 }
 
 type webhookRefreshEnvelope struct {
@@ -171,6 +174,7 @@ func New(opts Options) *Service {
 	}
 	return &Service{
 		settings:     opts.Settings,
+		configs:      opts.Configs,
 		strmDir:      canonicalLocalDir(strmDir),
 		listAccounts: opts.ListAccounts,
 		log:          log,
@@ -436,7 +440,11 @@ func (s *Service) refreshExplicitPaths(ctx context.Context, cfg storedConfig, mo
 	if mode == ModeStorage {
 		targetStorageID = storageID
 	}
-	msg, err := s.postRefreshBatched(ctx, cfg, targetStorageID, paths)
+	var directStoragePaths *bool
+	if targetStorageID > 0 {
+		directStoragePaths = boolPtr(true)
+	}
+	msg, err := s.postRefreshBatched(ctx, cfg, targetStorageID, paths, directStoragePaths)
 	if err != nil {
 		return RefreshResult{}, err
 	}
@@ -466,7 +474,7 @@ func (s *Service) refreshFull(ctx context.Context, cfg storedConfig, mode string
 		}
 		targetStorageID = storageID
 	}
-	msg, err := s.postRefreshOnce(ctx, cfg, targetStorageID, nil)
+	msg, err := s.postRefreshOnce(ctx, cfg, targetStorageID, nil, nil)
 	if err != nil {
 		return RefreshResult{}, err
 	}
@@ -491,11 +499,11 @@ func (s *Service) findStorageByID(ctx context.Context, cfg storedConfig, storage
 	return nil, domain.Errorf(domain.CodeValidation, "所选观影存储源不存在")
 }
 
-func (s *Service) postRefreshBatched(ctx context.Context, cfg storedConfig, storageID int64, paths []string) (string, error) {
+func (s *Service) postRefreshBatched(ctx context.Context, cfg storedConfig, storageID int64, paths []string, directStoragePaths *bool) (string, error) {
 	var lastMsg string
 	for start := 0; start < len(paths); start += refreshBatchSize {
 		end := min(start+refreshBatchSize, len(paths))
-		msg, err := s.postRefreshOnce(ctx, cfg, storageID, paths[start:end])
+		msg, err := s.postRefreshOnce(ctx, cfg, storageID, paths[start:end], directStoragePaths)
 		if err != nil {
 			return "", err
 		}
@@ -506,10 +514,11 @@ func (s *Service) postRefreshBatched(ctx context.Context, cfg storedConfig, stor
 	return lastMsg, nil
 }
 
-func (s *Service) postRefreshOnce(ctx context.Context, cfg storedConfig, storageID int64, paths []string) (string, error) {
+func (s *Service) postRefreshOnce(ctx context.Context, cfg storedConfig, storageID int64, paths []string, directStoragePaths *bool) (string, error) {
 	payload := webhookRefreshPayload{
-		StorageID: storageID,
-		Paths:     paths,
+		StorageID:          storageID,
+		Paths:              paths,
+		DirectStoragePaths: directStoragePaths,
 	}
 	reqBody, err := json.Marshal(payload)
 	if err != nil {
@@ -571,6 +580,10 @@ func (s *Service) postRefreshOnce(ctx context.Context, cfg storedConfig, storage
 		return "", domain.Errorf(domain.CodeDriverError, "观影未匹配到目标存储源：%s", msg)
 	}
 	return strings.TrimSpace(env.Data.Message), nil
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 func withRefreshConfig(result RefreshResult, cfg storedConfig) RefreshResult {

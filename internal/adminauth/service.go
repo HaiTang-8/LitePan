@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ const (
 	KeySessionTimeout             = "session_timeout"
 	KeyPublicIndexEnabled         = "public_index_enabled"
 	KeyWebDAVEnabled              = "webdav_enabled"
+	KeyWebDAVExposedAccounts      = "webdav_exposed_accounts"
 	KeyIndexAccountSwitchMode     = "index_account_switch_mode"
 	KeyCompactHomeEnabled         = "compact_home_enabled"
 	KeyAdminHomeReturnMode        = "admin_home_return_mode"
@@ -88,11 +90,15 @@ type SystemConfig struct {
 	LogRetentionDays           int     `json:"log_retention_days,omitempty"`
 	AuthActiveRefreshEnabled   bool    `json:"auth_active_refresh_enabled,omitempty"`
 	WebDAVEnabled              bool    `json:"webdav_enabled"`
+	WebDAVRestrictAccounts     bool    `json:"webdav_restrict_accounts"`
+	WebDAVExposedAccountIDs    []int64 `json:"webdav_exposed_account_ids"`
 	TwoFactorEnabled           bool    `json:"two_factor_enabled"`
 }
 
 type WebDAVConfigRequest struct {
-	WebDAVEnabled *bool `json:"webdav_enabled"`
+	WebDAVEnabled           *bool    `json:"webdav_enabled"`
+	WebDAVRestrictAccounts  *bool    `json:"webdav_restrict_accounts"`
+	WebDAVExposedAccountIDs *[]int64 `json:"webdav_exposed_account_ids"`
 }
 
 type UpdateCredentialsRequest struct {
@@ -458,6 +464,7 @@ func (s *Service) SystemConfig(ctx context.Context) (SystemConfig, error) {
 		return SystemConfig{}, err
 	}
 	state := security.AssessAdminCredentialState(username, password)
+	webdavRestrict, webdavExposedIDs := s.webdavExposedAccounts(ctx)
 	return SystemConfig{
 		AdminUsername:              username,
 		SessionTimeout:             float64(s.sessionTimeout(ctx)) / 3600,
@@ -474,6 +481,8 @@ func (s *Service) SystemConfig(ctx context.Context) (SystemConfig, error) {
 		LogRetentionDays:           s.configInt(ctx, "log_retention_days", 30),
 		AuthActiveRefreshEnabled:   s.configBool(ctx, "auth_active_refresh_enabled", true),
 		WebDAVEnabled:              s.webdavEnabled(ctx),
+		WebDAVRestrictAccounts:     webdavRestrict,
+		WebDAVExposedAccountIDs:    webdavExposedIDs,
 		TwoFactorEnabled:           s.twoFactorEnabled(ctx),
 	}, nil
 }
@@ -496,7 +505,38 @@ func (s *Service) IndexStrmAutoDetectEnabled(ctx context.Context) bool {
 
 func (s *Service) UpdateWebDAVConfig(ctx context.Context, req WebDAVConfigRequest) error {
 	if req.WebDAVEnabled != nil {
-		_ = s.setConfig(ctx, KeyWebDAVEnabled, boolString(*req.WebDAVEnabled))
+		if err := s.setConfig(ctx, KeyWebDAVEnabled, boolString(*req.WebDAVEnabled)); err != nil {
+			return domain.Wrap(domain.CodeInternal, err)
+		}
+	}
+	if req.WebDAVRestrictAccounts != nil {
+		if !*req.WebDAVRestrictAccounts {
+			if err := s.setConfig(ctx, KeyWebDAVExposedAccounts, "*"); err != nil {
+				return domain.Wrap(domain.CodeInternal, err)
+			}
+			return nil
+		}
+		var ids []int64
+		if req.WebDAVExposedAccountIDs != nil {
+			ids = *req.WebDAVExposedAccountIDs
+		}
+		raw, err := json.Marshal(normalizeAccountIDs(ids))
+		if err != nil {
+			return domain.Wrap(domain.CodeInternal, err)
+		}
+		if err := s.setConfig(ctx, KeyWebDAVExposedAccounts, string(raw)); err != nil {
+			return domain.Wrap(domain.CodeInternal, err)
+		}
+		return nil
+	}
+	if req.WebDAVExposedAccountIDs != nil {
+		raw, err := json.Marshal(normalizeAccountIDs(*req.WebDAVExposedAccountIDs))
+		if err != nil {
+			return domain.Wrap(domain.CodeInternal, err)
+		}
+		if err := s.setConfig(ctx, KeyWebDAVExposedAccounts, string(raw)); err != nil {
+			return domain.Wrap(domain.CodeInternal, err)
+		}
 	}
 	return nil
 }
@@ -673,6 +713,42 @@ func (s *Service) publicIndexEnabled(ctx context.Context) bool {
 
 func (s *Service) webdavEnabled(ctx context.Context) bool {
 	return s.configBool(ctx, KeyWebDAVEnabled, true)
+}
+
+func (s *Service) webdavExposedAccounts(ctx context.Context) (bool, []int64) {
+	v, ok, err := s.configValue(ctx, KeyWebDAVExposedAccounts)
+	if err != nil || !ok {
+		return false, []int64{}
+	}
+	raw := strings.TrimSpace(v)
+	if raw == "" || raw == "*" {
+		return false, []int64{}
+	}
+	var ids []int64
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return true, []int64{}
+	}
+	return true, normalizeAccountIDs(ids)
+}
+
+func normalizeAccountIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return []int64{}
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (s *Service) headerEffectsEnabled(ctx context.Context) bool {

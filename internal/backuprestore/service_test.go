@@ -274,3 +274,151 @@ func TestBackupTamperIsDetected(t *testing.T) {
 		t.Fatalf("tamper error = %v", err)
 	}
 }
+
+func TestSettingsRestorePreservesTargetWebDAVExposedAccounts(t *testing.T) {
+	t.Run("target_has_value", func(t *testing.T) {
+		env := newTestEnv(t)
+		t.Cleanup(func() {
+			if env.db != nil {
+				_ = env.db.Close()
+			}
+		})
+		if err := env.store.Configs.Set(env.ctx, "cache_ttl", "15"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.Configs.Set(env.ctx, "webdav_exposed_accounts", "[1]"); err != nil {
+			t.Fatal(err)
+		}
+		record, err := env.service.Create(env.ctx, CreateRequest{Note: "settings", Password: testPassword})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.Configs.Set(env.ctx, "cache_ttl", "99"); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.Configs.Set(env.ctx, "webdav_exposed_accounts", "[9]"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.service.PrepareRestore(env.ctx, record.ID, RestoreRequest{Password: testPassword}); err != nil {
+			t.Fatal(err)
+		}
+		env.close(t)
+		if _, err := ApplyPending(env.ctx, ApplyOptions{DataDir: env.dataDir, DBPath: env.dbPath}); err != nil {
+			t.Fatal(err)
+		}
+
+		db, err := store.Open(env.ctx, store.Options{Path: env.dbPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		configs, err := store.New(db).Configs.All(env.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configs["cache_ttl"] != "15" {
+			t.Fatalf("cache_ttl = %q, want 15", configs["cache_ttl"])
+		}
+		if configs["webdav_exposed_accounts"] != "[9]" {
+			t.Fatalf("webdav_exposed_accounts = %q, want [9]", configs["webdav_exposed_accounts"])
+		}
+	})
+
+	t.Run("target_absent_value", func(t *testing.T) {
+		src := newTestEnv(t)
+		t.Cleanup(func() {
+			if src.db != nil {
+				_ = src.db.Close()
+			}
+		})
+		if err := src.store.Configs.Set(src.ctx, "cache_ttl", "25"); err != nil {
+			t.Fatal(err)
+		}
+		if err := src.store.Configs.Set(src.ctx, "webdav_exposed_accounts", "[1]"); err != nil {
+			t.Fatal(err)
+		}
+		record, err := src.service.Create(src.ctx, CreateRequest{Note: "settings", Password: testPassword})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dst := newTestEnv(t)
+		t.Cleanup(func() {
+			if dst.db != nil {
+				_ = dst.db.Close()
+			}
+		})
+		f, err := os.Open(src.service.backupPath(record.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		imported, err := dst.service.Import(dst.ctx, "backup.lpb", testPassword, f)
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dst.service.PrepareRestore(dst.ctx, imported.Record.ID, RestoreRequest{Password: testPassword}); err != nil {
+			t.Fatal(err)
+		}
+		dst.close(t)
+		if _, err := ApplyPending(dst.ctx, ApplyOptions{DataDir: dst.dataDir, DBPath: dst.dbPath}); err != nil {
+			t.Fatal(err)
+		}
+
+		db, err := store.Open(dst.ctx, store.Options{Path: dst.dbPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		configs, err := store.New(db).Configs.All(dst.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configs["cache_ttl"] != "25" {
+			t.Fatalf("cache_ttl = %q, want 25", configs["cache_ttl"])
+		}
+		if val, exists := configs["webdav_exposed_accounts"]; exists {
+			t.Fatalf("webdav_exposed_accounts should remain absent, got %q", val)
+		}
+	})
+
+	t.Run("full_restore_keeps_backup_value", func(t *testing.T) {
+		env := newTestEnv(t)
+		t.Cleanup(func() {
+			if env.db != nil {
+				_ = env.db.Close()
+			}
+		})
+		createAccount(t, env, "backup-account")
+		if err := env.store.Configs.Set(env.ctx, "webdav_exposed_accounts", "[1]"); err != nil {
+			t.Fatal(err)
+		}
+		record, err := env.service.Create(env.ctx, CreateRequest{Note: "full", Password: testPassword, IncludeAccounts: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.Configs.Set(env.ctx, "webdav_exposed_accounts", "[9]"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.service.PrepareRestore(env.ctx, record.ID, RestoreRequest{Password: testPassword}); err != nil {
+			t.Fatal(err)
+		}
+		env.close(t)
+		if _, err := ApplyPending(env.ctx, ApplyOptions{DataDir: env.dataDir, DBPath: env.dbPath}); err != nil {
+			t.Fatal(err)
+		}
+
+		db, err := store.Open(env.ctx, store.Options{Path: env.dbPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		configs, err := store.New(db).Configs.All(env.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configs["webdav_exposed_accounts"] != "[1]" {
+			t.Fatalf("full restore webdav_exposed_accounts = %q, want [1]", configs["webdav_exposed_accounts"])
+		}
+	})
+}

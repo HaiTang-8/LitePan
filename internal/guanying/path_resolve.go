@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"litepan/internal/domain"
+	"litepan/internal/share/dav"
 )
 
 type strmPathRule struct {
@@ -23,6 +24,20 @@ type mappedChange struct {
 	updateType     string
 	isDir          bool
 	mappedTaskRoot string
+}
+
+type localFSStorageMatch struct {
+	rootAbs     string
+	mountPrefix string
+	nameMatch   bool
+}
+
+type resolvedLocalFS struct {
+	isDavRoot    bool
+	isDavAccount bool
+	useStatic    bool
+	staticMatch  localFSStorageMatch
+	davRootCands []localFSStorageMatch
 }
 
 func (s *Service) refreshIncremental(ctx context.Context, cfg storedConfig, mode string, req RefreshRequest) (RefreshResult, error) {
@@ -68,19 +83,22 @@ func (s *Service) refreshIncremental(ctx context.Context, cfg storedConfig, mode
 	rules := parseStrmPathMaps(cfg.StrmPathMaps, strmDirAbs, s.strmDir)
 	hasManualRules := len(rules) > 0
 
-	storageRootAbs := ""
+	var resolvedFS resolvedLocalFS
 	useLocalFSRoot := false
 	if !hasManualRules && selected != nil {
-		if root, ok := s.resolveLocalFSStorageRoot(ctx, *selected); ok {
-			storageRootAbs = root
-			useLocalFSRoot = true
+		var err error
+		resolvedFS, err = s.resolveLocalFSStorage(ctx, *selected, strmDirAbs)
+		if err != nil {
+			return RefreshResult{}, err
 		}
+		useLocalFSRoot = resolvedFS.useStatic
 	}
 
 	mapped := make([]mappedChange, 0, len(req.Changes))
 	outsideCount := 0
 	unmappedCount := 0
 	sampleUnmapped := ""
+	anyStrippedByMountPath := false
 
 	for _, ch := range req.Changes {
 		relPath := normalizeRelSlash(ch.RelPath)
@@ -105,32 +123,38 @@ func (s *Service) refreshIncremental(ctx context.Context, cfg storedConfig, mode
 			if targetPath == "/" {
 				continue
 			}
-		case useLocalFSRoot:
+		case resolvedFS.isDavRoot:
 			absChange := filepath.Join(strmDirAbs, filepath.FromSlash(relPath))
-			rel, ok, isRoot := relUnderRoot(storageRootAbs, absChange)
+			cand, rel, isRoot, ok := selectBestDavRootCandidate(resolvedFS.davRootCands, absChange)
 			if !ok {
 				outsideCount++
 				continue
 			}
-			if isRoot {
+			var keep bool
+			targetPath, mappedTaskRoot, keep = mapLocalFSMatchChange(cand, rel, isRoot, strmDirAbs, taskRelDir, ch.IsDir, updateType)
+			if !keep {
 				continue
 			}
-			targetPath = "/" + rel
-			if taskRelDir != "" {
-				absTaskRoot := filepath.Join(strmDirAbs, filepath.FromSlash(taskRelDir))
-				if taskRel, taskOK, taskIsRoot := relUnderRoot(storageRootAbs, absTaskRoot); taskOK {
-					if taskIsRoot {
-						mappedTaskRoot = "/"
-					} else {
-						mappedTaskRoot = "/" + taskRel
-					}
-				}
+		case useLocalFSRoot:
+			absChange := filepath.Join(strmDirAbs, filepath.FromSlash(relPath))
+			rel, ok, isRoot := relUnderRoot(resolvedFS.staticMatch.rootAbs, absChange)
+			if !ok {
+				outsideCount++
+				continue
+			}
+			var keep bool
+			targetPath, mappedTaskRoot, keep = mapLocalFSMatchChange(resolvedFS.staticMatch, rel, isRoot, strmDirAbs, taskRelDir, ch.IsDir, updateType)
+			if !keep {
+				continue
 			}
 		case selected != nil:
-			var isRoot bool
-			targetPath, mappedTaskRoot, isRoot = mapChangeByMountPath(relPath, taskRelDir, selected.MountPath)
+			var isRoot, stripped bool
+			targetPath, mappedTaskRoot, isRoot, stripped = mapChangeByMountPath(relPath, taskRelDir, selected.MountPath)
 			if isRoot || targetPath == "" || targetPath == "/" {
 				continue
+			}
+			if stripped {
+				anyStrippedByMountPath = true
 			}
 		default:
 			targetPath = "/" + relPath
@@ -148,7 +172,7 @@ func (s *Service) refreshIncremental(ctx context.Context, cfg storedConfig, mode
 	}
 
 	if len(mapped) == 0 {
-		if useLocalFSRoot && outsideCount > 0 && unmappedCount == 0 {
+		if (useLocalFSRoot || resolvedFS.isDavRoot) && outsideCount > 0 && unmappedCount == 0 {
 			return RefreshResult{
 				Mode:        "skipped",
 				StorageID:   storageID,
@@ -193,7 +217,12 @@ func (s *Service) refreshIncremental(ctx context.Context, cfg storedConfig, mode
 		return s.fallbackIncremental(ctx, cfg, mode, storageID, storageName, false, fallbackMode, reason)
 	}
 
-	msg, err := s.postRefreshBatched(ctx, cfg, storageID, paths)
+	var directStoragePaths *bool
+	if storageID > 0 {
+		direct := hasManualRules || resolvedFS.isDavRoot || resolvedFS.isDavAccount || useLocalFSRoot || anyStrippedByMountPath
+		directStoragePaths = boolPtr(direct)
+	}
+	msg, err := s.postRefreshBatched(ctx, cfg, storageID, paths, directStoragePaths)
 	if err != nil {
 		return RefreshResult{}, err
 	}
@@ -228,14 +257,31 @@ func (s *Service) fallbackIncremental(ctx context.Context, cfg storedConfig, mod
 	return res, nil
 }
 
-func (s *Service) resolveLocalFSStorageRoot(ctx context.Context, target Storage) (string, bool) {
+func (s *Service) resolveLocalFSStorage(ctx context.Context, target Storage, strmDirAbs string) (resolvedLocalFS, error) {
+	isDavRoot, accountName, subPath, isDavAccount := inspectDavMountPath(target.MountPath)
+	res := resolvedLocalFS{
+		isDavRoot:    isDavRoot,
+		isDavAccount: isDavAccount,
+	}
+
+	filterWebDAV := (isDavAccount || isDavRoot) && s.configs != nil
+	var exposedRaw string
+	var exposedOK bool
+	if filterWebDAV {
+		var err error
+		exposedRaw, exposedOK, err = s.configs.Get(ctx, dav.ConfigWebDAVExposedAccounts)
+		if err != nil {
+			return res, err
+		}
+	}
+
 	if s.listAccounts == nil {
-		return "", false
+		return res, nil
 	}
 	accounts, err := s.listAccounts(ctx)
 	if err != nil {
 		s.log.Warn("读取账号列表以匹配观影存储源失败", "error", err)
-		return "", false
+		return res, nil
 	}
 	localAccounts := make([]*domain.Account, 0, len(accounts))
 	for _, acc := range accounts {
@@ -245,41 +291,118 @@ func (s *Service) resolveLocalFSStorageRoot(ctx context.Context, target Storage)
 		if !strings.EqualFold(strings.TrimSpace(acc.DriverType), "localfs") {
 			continue
 		}
+		if filterWebDAV {
+			exposed, err := dav.IsAccountExposedByRawConfig(exposedRaw, exposedOK, acc)
+			if err != nil {
+				return res, err
+			}
+			if !exposed {
+				continue
+			}
+		}
 		localAccounts = append(localAccounts, acc)
 	}
 	if len(localAccounts) == 0 {
-		return "", false
+		return res, nil
 	}
 
-	// Priority 2: parse /dav/<accountName>[/<subPath>] from target.MountPath.
-	if accountName, subPath, ok := parseDavMountPath(target.MountPath); ok {
+	switch {
+	case isDavAccount:
 		for _, acc := range localAccounts {
 			if strings.EqualFold(strings.TrimSpace(acc.Name), accountName) {
 				rootAbs := decodeLocalFSRootPath(acc.Config)
 				if subPath != "" {
 					rootAbs = canonicalLocalDir(filepath.Join(rootAbs, filepath.FromSlash(subPath)))
 				}
-				return rootAbs, true
+				res.useStatic = true
+				res.staticMatch = localFSStorageMatch{rootAbs: rootAbs}
+				return res, nil
 			}
 		}
-	}
-
-	// Priority 3: match active localfs account by storage name (case-insensitive).
-	targetName := strings.TrimSpace(target.Name)
-	if targetName != "" {
+		return res, nil
+	case isDavRoot:
+		targetName := strings.TrimSpace(target.Name)
+		cands := make([]localFSStorageMatch, 0, len(localAccounts))
 		for _, acc := range localAccounts {
-			if strings.EqualFold(strings.TrimSpace(acc.Name), targetName) {
-				return decodeLocalFSRootPath(acc.Config), true
+			accName := strings.Trim(strings.TrimSpace(acc.Name), "/")
+			if accName == "" {
+				continue
+			}
+			cands = append(cands, localFSStorageMatch{
+				rootAbs:     decodeLocalFSRootPath(acc.Config),
+				mountPrefix: "/" + accName,
+				nameMatch:   targetName != "" && strings.EqualFold(accName, targetName),
+			})
+		}
+		res.davRootCands = cands
+		return res, nil
+	default:
+		targetName := strings.TrimSpace(target.Name)
+		if targetName != "" && strmDirAbs != "" {
+			for _, acc := range localAccounts {
+				if strings.EqualFold(strings.TrimSpace(acc.Name), targetName) {
+					accRoot := decodeLocalFSRootPath(acc.Config)
+					if _, ok, isRoot := relUnderRoot(strmDirAbs, accRoot); ok && !isRoot {
+						res.useStatic = true
+						res.staticMatch = localFSStorageMatch{rootAbs: accRoot}
+						return res, nil
+					}
+				}
 			}
 		}
+		return res, nil
 	}
-	return "", false
 }
 
-func parseDavMountPath(mountPath string) (string, string, bool) {
+func selectBestDavRootCandidate(cands []localFSStorageMatch, absChange string) (best localFSStorageMatch, bestRel string, bestIsRoot bool, matched bool) {
+	for _, cand := range cands {
+		rel, ok, isRoot := relUnderRoot(cand.rootAbs, absChange)
+		if !ok {
+			continue
+		}
+		if !matched ||
+			(cand.nameMatch && !best.nameMatch) ||
+			(cand.nameMatch == best.nameMatch && len(cand.rootAbs) > len(best.rootAbs)) {
+			best = cand
+			bestRel = rel
+			bestIsRoot = isRoot
+			matched = true
+		}
+	}
+	return best, bestRel, bestIsRoot, matched
+}
+
+func mapLocalFSMatchChange(match localFSStorageMatch, rel string, isRoot bool, strmDirAbs, taskRelDir string, isDir bool, updateType string) (targetPath, mappedTaskRoot string, keep bool) {
+	if isRoot {
+		if match.mountPrefix == "" || !isDir || updateType != "Deleted" {
+			return "", "", false
+		}
+	}
+	targetPath = joinUnixTarget(match.mountPrefix, rel)
+	if match.mountPrefix != "" {
+		mappedTaskRoot = normalizeUnixPath(match.mountPrefix)
+	}
+	if taskRelDir != "" {
+		absTaskRoot := filepath.Join(strmDirAbs, filepath.FromSlash(taskRelDir))
+		if taskRel, taskOK, taskIsRoot := relUnderRoot(match.rootAbs, absTaskRoot); taskOK {
+			if taskIsRoot {
+				if match.mountPrefix != "" {
+					mappedTaskRoot = normalizeUnixPath(match.mountPrefix)
+				} else {
+					mappedTaskRoot = "/"
+				}
+			} else {
+				mappedTaskRoot = joinUnixTarget(match.mountPrefix, taskRel)
+			}
+		}
+	}
+	return targetPath, mappedTaskRoot, true
+}
+
+func inspectDavMountPath(mountPath string) (isDavRoot bool, accountName string, subPath string, isDavAccount bool) {
 	raw := strings.TrimSpace(strings.ReplaceAll(mountPath, "\\", "/"))
 	if raw == "" {
-		return "", "", false
+		return false, "", "", false
 	}
 	if unescaped, err := url.PathUnescape(raw); err == nil {
 		raw = unescaped
@@ -295,14 +418,12 @@ func parseDavMountPath(mountPath string) (string, string, bool) {
 	for i, seg := range segs {
 		if strings.EqualFold(seg, "dav") {
 			if i+1 >= len(segs) {
-				return "", "", false
+				return true, "", "", false
 			}
-			accountName := segs[i+1]
-			subPath := strings.Join(segs[i+2:], "/")
-			return accountName, subPath, true
+			return false, segs[i+1], strings.Join(segs[i+2:], "/"), true
 		}
 	}
-	return "", "", false
+	return false, "", "", false
 }
 
 func decodeLocalFSRootPath(rawConfig string) string {
@@ -370,7 +491,7 @@ func relUnderRoot(rootAbs, targetAbs string) (string, bool, bool) {
 	return strings.TrimPrefix(relSlash, "/"), true, false
 }
 
-func mapChangeByMountPath(relPath, taskRelDir, mountPath string) (string, string, bool) {
+func mapChangeByMountPath(relPath, taskRelDir, mountPath string) (string, string, bool, bool) {
 	if taskRelDir != "" && (relPath == taskRelDir || strings.HasPrefix(relPath, taskRelDir+"/")) && strings.TrimSpace(mountPath) != "" {
 		taskSegs := strings.Split(taskRelDir, "/")
 		for n := len(taskSegs); n >= 1; n-- {
@@ -379,13 +500,13 @@ func mapChangeByMountPath(relPath, taskRelDir, mountPath string) (string, string
 				rest := strings.TrimPrefix(strings.TrimPrefix(relPath, prefix), "/")
 				taskRest := strings.TrimPrefix(strings.TrimPrefix(taskRelDir, prefix), "/")
 				if rest == "" {
-					return "/", "/", true
+					return "/", "/", true, true
 				}
 				mappedTaskRoot := "/"
 				if taskRest != "" {
 					mappedTaskRoot = "/" + taskRest
 				}
-				return "/" + rest, mappedTaskRoot, false
+				return "/" + rest, mappedTaskRoot, false, true
 			}
 		}
 	}
@@ -393,7 +514,7 @@ func mapChangeByMountPath(relPath, taskRelDir, mountPath string) (string, string
 	if taskRelDir != "" {
 		mappedTaskRoot = "/" + taskRelDir
 	}
-	return "/" + relPath, mappedTaskRoot, false
+	return "/" + relPath, mappedTaskRoot, false, false
 }
 
 func mountEndsWithSegments(mountPath, segs string) bool {
@@ -412,7 +533,7 @@ func mapChangeWithRules(relPath, taskRelDir string, rules []strmPathRule) (strin
 	for _, rule := range rules {
 		if rule.relPrefix == "" {
 			mapped := joinUnixTarget(rule.target, relPath)
-			taskRoot := ""
+			taskRoot := normalizeUnixPath(rule.target)
 			if taskRelDir != "" {
 				taskRoot = joinUnixTarget(rule.target, taskRelDir)
 			}

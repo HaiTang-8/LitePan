@@ -33,6 +33,8 @@ export interface SystemConfig {
   log_retention_days?: number;
   auth_active_refresh_enabled?: boolean;
   webdav_enabled?: boolean;
+  webdav_restrict_accounts?: boolean;
+  webdav_exposed_account_ids?: number[];
   two_factor_enabled?: boolean;
 }
 
@@ -54,6 +56,8 @@ export interface UpdateCredentialsRequest {
 
 export interface WebDAVConfigRequest {
   webdav_enabled?: boolean;
+  webdav_restrict_accounts?: boolean;
+  webdav_exposed_account_ids?: number[];
 }
 
 export interface ResetPasswordResult {

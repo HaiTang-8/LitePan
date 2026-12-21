@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -519,5 +520,101 @@ func TestTemporaryPasswordCannotUseBootstrapRestoreEndpoints(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/backups/import", nil)
 	if err := svc.EnsureAdminAccess(ctx, req, sess); err == nil {
 		t.Fatal("temporary password session must not use bootstrap restore endpoints")
+	}
+}
+
+func TestWebDAVExposedAccountsConfigLifecycle(t *testing.T) {
+	svc, configs, ctx := newTestAuth(t)
+
+	cfg, err := svc.SystemConfig(ctx)
+	if err != nil {
+		t.Fatalf("default SystemConfig: %v", err)
+	}
+	if cfg.WebDAVRestrictAccounts {
+		t.Fatal("default WebDAVRestrictAccounts should be false")
+	}
+	if cfg.WebDAVExposedAccountIDs == nil || len(cfg.WebDAVExposedAccountIDs) != 0 {
+		t.Fatalf("default WebDAVExposedAccountIDs = %#v, want empty non-nil slice", cfg.WebDAVExposedAccountIDs)
+	}
+
+	restrict := true
+	ids := []int64{5, -1, 2, 0, 5, 1}
+	if err := svc.UpdateWebDAVConfig(ctx, WebDAVConfigRequest{
+		WebDAVRestrictAccounts:  &restrict,
+		WebDAVExposedAccountIDs: &ids,
+	}); err != nil {
+		t.Fatalf("update restricted: %v", err)
+	}
+	raw, ok, err := configs.Get(ctx, KeyWebDAVExposedAccounts)
+	if err != nil || !ok || raw != "[1,2,5]" {
+		t.Fatalf("stored value = %q (ok=%v, err=%v), want [1,2,5]", raw, ok, err)
+	}
+	cfg, err = svc.SystemConfig(ctx)
+	if err != nil {
+		t.Fatalf("restricted SystemConfig: %v", err)
+	}
+	if !cfg.WebDAVRestrictAccounts || !slices.Equal(cfg.WebDAVExposedAccountIDs, []int64{1, 2, 5}) {
+		t.Fatalf("got restrict=%v ids=%v, want true [1 2 5]", cfg.WebDAVRestrictAccounts, cfg.WebDAVExposedAccountIDs)
+	}
+
+	if err := svc.UpdateWebDAVConfig(ctx, WebDAVConfigRequest{
+		WebDAVRestrictAccounts: &restrict,
+	}); err != nil {
+		t.Fatalf("update restricted empty: %v", err)
+	}
+	raw, _, _ = configs.Get(ctx, KeyWebDAVExposedAccounts)
+	if raw != "[]" {
+		t.Fatalf("stored empty restricted value = %q, want []", raw)
+	}
+	cfg, err = svc.SystemConfig(ctx)
+	if err != nil {
+		t.Fatalf("empty restricted SystemConfig: %v", err)
+	}
+	if !cfg.WebDAVRestrictAccounts || cfg.WebDAVExposedAccountIDs == nil || len(cfg.WebDAVExposedAccountIDs) != 0 {
+		t.Fatalf("got restrict=%v ids=%#v, want true []", cfg.WebDAVRestrictAccounts, cfg.WebDAVExposedAccountIDs)
+	}
+
+	onlyIDs := []int64{3, 3}
+	if err := svc.UpdateWebDAVConfig(ctx, WebDAVConfigRequest{
+		WebDAVExposedAccountIDs: &onlyIDs,
+	}); err != nil {
+		t.Fatalf("update ids only: %v", err)
+	}
+	raw, _, _ = configs.Get(ctx, KeyWebDAVExposedAccounts)
+	if raw != "[3]" {
+		t.Fatalf("stored ids-only value = %q, want [3]", raw)
+	}
+
+	unrestrict := false
+	if err := svc.UpdateWebDAVConfig(ctx, WebDAVConfigRequest{
+		WebDAVRestrictAccounts: &unrestrict,
+	}); err != nil {
+		t.Fatalf("update unrestricted: %v", err)
+	}
+	raw, _, _ = configs.Get(ctx, KeyWebDAVExposedAccounts)
+	if raw != "*" {
+		t.Fatalf("stored unrestricted value = %q, want *", raw)
+	}
+	cfg, err = svc.SystemConfig(ctx)
+	if err != nil {
+		t.Fatalf("unrestricted SystemConfig: %v", err)
+	}
+	if cfg.WebDAVRestrictAccounts || cfg.WebDAVExposedAccountIDs == nil || len(cfg.WebDAVExposedAccountIDs) != 0 {
+		t.Fatalf("got restrict=%v ids=%#v, want false []", cfg.WebDAVRestrictAccounts, cfg.WebDAVExposedAccountIDs)
+	}
+}
+
+func TestUpdateWebDAVConfigReturnsStorageErrors(t *testing.T) {
+	failure := errors.New("write failed")
+	repo := &unavailableConfigRepo{writeErr: failure}
+	svc := New(repo, []byte("test-secret-key-min-16b"), nil)
+
+	enabled := false
+	if err := svc.UpdateWebDAVConfig(t.Context(), WebDAVConfigRequest{WebDAVEnabled: &enabled}); !errors.Is(err, failure) {
+		t.Fatalf("WebDAVEnabled error = %v, want %v", err, failure)
+	}
+	restrict := false
+	if err := svc.UpdateWebDAVConfig(t.Context(), WebDAVConfigRequest{WebDAVRestrictAccounts: &restrict}); !errors.Is(err, failure) {
+		t.Fatalf("WebDAVRestrictAccounts error = %v, want %v", err, failure)
 	}
 }

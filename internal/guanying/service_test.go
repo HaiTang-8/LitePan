@@ -3,6 +3,7 @@ package guanying
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"litepan/internal/domain"
 	"litepan/internal/settings"
+	"litepan/internal/share/dav"
 	"litepan/internal/store"
 )
 
@@ -504,6 +506,9 @@ func TestIncrementalSkipsFallbacksBatchingAndResponseErrors(t *testing.T) {
 	if _, hasStorageID := rawBodies[0]["storage_id"]; hasStorageID {
 		t.Fatalf("global 模式应省略 storage_id: %+v", rawBodies[0])
 	}
+	if _, hasDirect := rawBodies[0]["direct_storage_paths"]; hasDirect {
+		t.Fatalf("global 模式应省略 direct_storage_paths: %+v", rawBodies[0])
+	}
 	batches = nil
 	rawBodies = nil
 	mu.Unlock()
@@ -540,6 +545,9 @@ func TestIncrementalSkipsFallbacksBatchingAndResponseErrors(t *testing.T) {
 	}
 	if _, hasPaths := rawBodies[0]["paths"]; hasPaths {
 		t.Fatalf("full 模式应省略 paths: %+v", rawBodies[0])
+	}
+	if _, hasDirect := rawBodies[0]["direct_storage_paths"]; hasDirect {
+		t.Fatalf("full 模式应省略 direct_storage_paths: %+v", rawBodies[0])
 	}
 	// 6. accepted=false & blocked=false 返回未匹配错误
 	respJSON = `{"code":0,"message":"success","data":{"accepted":false,"blocked":false,"message":"没有命中任何路径映射"}}`
@@ -584,4 +592,665 @@ func TestGuanyingHTTPErrorReadsErrorField(t *testing.T) {
 	if !strings.Contains(err.Error(), "无效的 storage_id 参数") {
 		t.Fatalf("应解析 error 字段: %v", err)
 	}
+}
+
+func TestDavRootAndDirectStoragePaths(t *testing.T) {
+	ctx := context.Background()
+	settingsSvc := newTestSettings(t)
+
+	realStrmDir := filepath.Join(t.TempDir(), "strm")
+	if err := os.MkdirAll(filepath.Join(realStrmDir, "云下载"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	type receivedCall struct {
+		body webhookRefreshPayload
+		raw  map[string]any
+	}
+	var mu sync.Mutex
+	var storagesResp []Storage
+	var calls []receivedCall
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case webhookStoragesPath:
+			mu.Lock()
+			data := append([]Storage(nil), storagesResp...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": data})
+		case webhookRefreshPath:
+			bodyBytes, _ := io.ReadAll(r.Body)
+			var payload webhookRefreshPayload
+			_ = json.Unmarshal(bodyBytes, &payload)
+			var raw map[string]any
+			_ = json.Unmarshal(bodyBytes, &raw)
+			mu.Lock()
+			calls = append(calls, receivedCall{body: payload, raw: raw})
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"code":0,"message":"success","data":{"accepted":true,"blocked":false,"message":"ok"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	var accounts []*domain.Account
+	svc := New(Options{
+		Settings: settingsSvc,
+		StrmDir:  realStrmDir,
+		ListAccounts: func(context.Context) ([]*domain.Account, error) {
+			return accounts, nil
+		},
+	})
+	st, err := svc.Replace(ctx, []UpdateRequest{{Name: "观影", ServerURL: upstream.URL, Token: "gy_whk_dav"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgID := st.Items[0].ID
+
+	reset := func(storages []Storage, accs []*domain.Account) {
+		mu.Lock()
+		storagesResp = storages
+		calls = nil
+		mu.Unlock()
+		accounts = accs
+	}
+
+	for _, mountPath := range []string{"/dav", "/prefix/dav"} {
+		t.Run("WebDAV 根挂载 "+mountPath+" 同名存储源补充账号前缀", func(t *testing.T) {
+			reset(
+				[]Storage{{ID: 12, Name: "115strm", Type: "webdav", MountPath: mountPath}},
+				[]*domain.Account{
+					{ID: 1, Name: "115", DriverType: "115_open", IsActive: true, Config: `{}`},
+					{ID: 2, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, realStrmDir)},
+					{ID: 3, Name: "movie-only", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "云下载"))},
+				},
+			)
+
+			res, err := svc.Refresh(ctx, RefreshRequest{
+				ConfigID:    cfgID,
+				Mode:        ModeStorage,
+				StorageID:   12,
+				ScanMode:    ScanModeIncremental,
+				HasUpstream: true,
+				Changes: []PathChange{
+					{RelPath: "云下载/沙丘2 (2024)/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+					{RelPath: "云下载/沙丘2 (2024)/movie.nfo", TaskRelDir: "云下载", UpdateType: "Modified"},
+					{RelPath: "云下载/flat.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+					{RelPath: "云下载/旧片/old.strm", TaskRelDir: "云下载", UpdateType: "Deleted"},
+					{RelPath: "云下载", TaskRelDir: "云下载", UpdateType: "Modified", IsDir: true},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Refresh 失败: %v", err)
+			}
+			wantPaths := []string{"/115strm/云下载/flat.strm", "/115strm/云下载/旧片", "/115strm/云下载/沙丘2 (2024)"}
+			mu.Lock()
+			defer mu.Unlock()
+			if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, wantPaths) {
+				t.Fatalf("路径换算异常: res=%+v calls=%+v want=%v", res, calls, wantPaths)
+			}
+			if calls[0].body.DirectStoragePaths == nil || !*calls[0].body.DirectStoragePaths {
+				t.Fatalf("应设置 direct_storage_paths=true: raw=%+v", calls[0].raw)
+			}
+		})
+	}
+
+	t.Run("WebDAV 根挂载仅命中子目录 localfs 账号时保留平铺文件并跳过越界", func(t *testing.T) {
+		reset(
+			[]Storage{{ID: 13, Name: "115strm", Type: "webdav", MountPath: "/dav"}},
+			[]*domain.Account{
+				{ID: 2, Name: "movie-only", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "云下载"))},
+			},
+		)
+
+		res, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   13,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes: []PathChange{
+				{RelPath: "云下载/flat.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+				{RelPath: "云下载/沙丘2 (2024)/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+				{RelPath: "剧集/三体/S01E01.strm", TaskRelDir: "剧集", UpdateType: "Created"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		wantPaths := []string{"/movie-only/flat.strm", "/movie-only/沙丘2 (2024)"}
+		mu.Lock()
+		defer mu.Unlock()
+		if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, wantPaths) {
+			t.Fatalf("子目录账号路径换算异常: res=%+v calls=%+v want=%v", res, calls, wantPaths)
+		}
+		if calls[0].body.DirectStoragePaths == nil || !*calls[0].body.DirectStoragePaths {
+			t.Fatalf("应设置 direct_storage_paths=true: raw=%+v", calls[0].raw)
+		}
+	})
+
+	t.Run("WebDAV 非 localfs 账号 /dav/115 不应落入 Priority 3 按名称剥离前缀", func(t *testing.T) {
+		reset(
+			[]Storage{{ID: 14, Name: "115strm", Type: "webdav", MountPath: "/dav/115"}},
+			[]*domain.Account{
+				{ID: 1, Name: "115", DriverType: "115_open", IsActive: true, Config: `{}`},
+				{ID: 2, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "云下载"))},
+			},
+		)
+
+		res, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   14,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes: []PathChange{
+				{RelPath: "云下载/沙丘2 (2024)/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		wantPaths := []string{"/云下载/沙丘2 (2024)"}
+		mu.Lock()
+		defer mu.Unlock()
+		if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, wantPaths) {
+			t.Fatalf("非 localfs WebDAV 账号不应走 Priority 3 剥离前缀: res=%+v calls=%+v want=%v", res, calls, wantPaths)
+		}
+		if calls[0].body.DirectStoragePaths == nil || !*calls[0].body.DirectStoragePaths {
+			t.Fatalf("应设置 direct_storage_paths=true: raw=%+v", calls[0].raw)
+		}
+	})
+
+	t.Run("非 WebDAV 空 mount_path 存储源发送 direct_storage_paths=false", func(t *testing.T) {
+		reset(
+			[]Storage{{ID: 15, Name: "MyOpenList", Type: "openlist", MountPath: ""}},
+			[]*domain.Account{
+				{ID: 2, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, realStrmDir)},
+			},
+		)
+
+		res, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   15,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes: []PathChange{
+				{RelPath: "云下载/黑客帝国/matrix.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		wantPaths := []string{"/云下载/黑客帝国"}
+		mu.Lock()
+		defer mu.Unlock()
+		if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, wantPaths) {
+			t.Fatalf("openlist 回退路径异常: res=%+v calls=%+v want=%v", res, calls, wantPaths)
+		}
+		rawVal, exists := calls[0].raw["direct_storage_paths"]
+		if !exists || rawVal != false {
+			t.Fatalf("应显式发送 direct_storage_paths=false: raw=%+v", calls[0].raw)
+		}
+	})
+
+	t.Run("显式路径刷新按模式设置 direct_storage_paths", func(t *testing.T) {
+		reset(nil, nil)
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:  cfgID,
+			Mode:      ModeStorage,
+			StorageID: 15,
+			Paths:     []string{"/115strm/云下载/电影"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID: cfgID,
+			Mode:     ModeGlobal,
+			Paths:    []string{"/115strm/云下载/电影"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) != 2 {
+			t.Fatalf("应发送 2 次请求: %+v", calls)
+		}
+		if v, ok := calls[0].raw["direct_storage_paths"]; !ok || v != true {
+			t.Fatalf("指定存储源显式路径应设置 direct_storage_paths=true: %+v", calls[0].raw)
+		}
+		if _, ok := calls[1].raw["direct_storage_paths"]; ok {
+			t.Fatalf("全局模式显式路径应省略 direct_storage_paths: %+v", calls[1].raw)
+		}
+	})
+}
+
+type stubConfigRepo struct {
+	domain.ConfigRepository
+	mu     sync.RWMutex
+	values map[string]string
+	err    error
+}
+
+func (r *stubConfigRepo) Get(_ context.Context, key string) (string, bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.err != nil {
+		return "", false, r.err
+	}
+	v, ok := r.values[key]
+	return v, ok, nil
+}
+
+func TestIncrementalReviewIssueFixes(t *testing.T) {
+	ctx := context.Background()
+	settingsSvc := newTestSettings(t)
+
+	baseTmp := t.TempDir()
+	realStrmDir := filepath.Join(baseTmp, "strm")
+	for _, sub := range []string{"115", "quark", "云下载/电影"} {
+		if err := os.MkdirAll(filepath.Join(realStrmDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type receivedCall struct {
+		body webhookRefreshPayload
+		raw  map[string]any
+	}
+	var mu sync.Mutex
+	var storagesResp []Storage
+	var calls []receivedCall
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case webhookStoragesPath:
+			mu.Lock()
+			data := append([]Storage(nil), storagesResp...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": data})
+		case webhookRefreshPath:
+			bodyBytes, _ := io.ReadAll(r.Body)
+			var payload webhookRefreshPayload
+			_ = json.Unmarshal(bodyBytes, &payload)
+			var raw map[string]any
+			_ = json.Unmarshal(bodyBytes, &raw)
+			mu.Lock()
+			calls = append(calls, receivedCall{body: payload, raw: raw})
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"code":0,"message":"success","data":{"accepted":true,"blocked":false,"message":"ok"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	var accounts []*domain.Account
+	cfgRepo := &stubConfigRepo{values: map[string]string{}}
+	svc := New(Options{
+		Settings: settingsSvc,
+		Configs:  cfgRepo,
+		StrmDir:  realStrmDir,
+		ListAccounts: func(context.Context) ([]*domain.Account, error) {
+			return accounts, nil
+		},
+	})
+	st, err := svc.Replace(ctx, []UpdateRequest{{Name: "观影", ServerURL: upstream.URL, Token: "gy_whk_fix"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgID := st.Items[0].ID
+
+	reset := func(storages []Storage, accs []*domain.Account, exposedVal string, hasExposed bool, cfgErr error) {
+		mu.Lock()
+		storagesResp = storages
+		calls = nil
+		mu.Unlock()
+		accounts = accs
+		cfgRepo.mu.Lock()
+		cfgRepo.err = cfgErr
+		if hasExposed {
+			cfgRepo.values[dav.ConfigWebDAVExposedAccounts] = exposedVal
+		} else {
+			delete(cfgRepo.values, dav.ConfigWebDAVExposedAccounts)
+		}
+		cfgRepo.mu.Unlock()
+	}
+
+	t.Run("Issue #1: /dav 根挂载按变动动态匹配多个兄弟 localfs 账号", func(t *testing.T) {
+		reset(
+			[]Storage{{ID: 21, Name: "LitePanWebDAV", Type: "webdav", MountPath: "/dav"}},
+			[]*domain.Account{
+				{ID: 1, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "115"))},
+				{ID: 2, Name: "quarkstrm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "quark"))},
+			},
+			"", false, nil,
+		)
+
+		res, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   21,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes: []PathChange{
+				{RelPath: "115/沙丘2/沙丘2.strm", TaskRelDir: "115", UpdateType: "Created"},
+				{RelPath: "quark/三体/S01E01.strm", TaskRelDir: "quark", UpdateType: "Created"},
+				{RelPath: "other/ignored.strm", TaskRelDir: "other", UpdateType: "Created"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		wantPaths := []string{"/115strm/沙丘2", "/quarkstrm/三体"}
+		mu.Lock()
+		defer mu.Unlock()
+		if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, wantPaths) {
+			t.Fatalf("兄弟账号解析异常: res=%+v calls=%+v want=%v", res, calls, wantPaths)
+		}
+		if calls[0].body.DirectStoragePaths == nil || !*calls[0].body.DirectStoragePaths {
+			t.Fatalf("应设置 direct_storage_paths=true: %+v", calls[0].raw)
+		}
+	})
+
+	t.Run("Issue #1: /dav 宽泛父目录账号不劫持同名子目录账号，无同名时选最长 rootAbs", func(t *testing.T) {
+		accs := []*domain.Account{
+			{ID: 1, Name: "host-data", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, baseTmp)},
+			{ID: 2, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "115"))},
+		}
+
+		reset([]Storage{{ID: 22, Name: "115strm", Type: "webdav", MountPath: "/dav"}}, accs, "", false, nil)
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   22,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "115/电影A/a.strm", TaskRelDir: "115", UpdateType: "Created"}},
+		}); err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		mu.Lock()
+		if len(calls) != 1 || !slices.Equal(calls[0].body.Paths, []string{"/115strm/电影A"}) {
+			mu.Unlock()
+			t.Fatalf("同名账号应优先于宽泛父目录账号: %+v", calls)
+		}
+		mu.Unlock()
+
+		reset([]Storage{{ID: 23, Name: "unrelated", Type: "webdav", MountPath: "/dav"}}, accs, "", false, nil)
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   23,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "115/电影A/a.strm", TaskRelDir: "115", UpdateType: "Created"}},
+		}); err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) != 1 || !slices.Equal(calls[0].body.Paths, []string{"/115strm/电影A"}) {
+			t.Fatalf("无同名匹配时应优先最长 rootAbs: %+v", calls)
+		}
+	})
+
+	t.Run("Issue #2: /dav 过滤非删除 isRoot 事件并守住 mappedTaskRoot 下界", func(t *testing.T) {
+		reset(
+			[]Storage{{ID: 24, Name: "LitePanDAV", Type: "webdav", MountPath: "/dav"}},
+			[]*domain.Account{
+				{ID: 2, Name: "movie-only", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "云下载", "电影"))},
+			},
+			"", false, nil,
+		)
+
+		res, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   24,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes: []PathChange{
+				{RelPath: "云下载/电影", TaskRelDir: "", UpdateType: "Modified", IsDir: true},
+				{RelPath: "云下载/电影", TaskRelDir: "云下载", UpdateType: "Created", IsDir: true},
+				{RelPath: "云下载/电影/flat-empty-task.strm", TaskRelDir: "", UpdateType: "Created"},
+				{RelPath: "云下载/电影/flat-above-root.strm", TaskRelDir: "云下载", UpdateType: "Created"},
+				{RelPath: "云下载/电影/沙丘2/沙丘2.strm", TaskRelDir: "", UpdateType: "Created"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		wantPaths := []string{"/movie-only/flat-above-root.strm", "/movie-only/flat-empty-task.strm", "/movie-only/沙丘2"}
+		mu.Lock()
+		if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, wantPaths) {
+			mu.Unlock()
+			t.Fatalf("isRoot 过滤或 mappedTaskRoot 下界异常: res=%+v calls=%+v want=%v", res, calls, wantPaths)
+		}
+		calls = nil
+		mu.Unlock()
+
+		// 整个账号根目录被删除时保留 /movie-only
+		resDel, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   24,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes: []PathChange{
+				{RelPath: "云下载/电影", TaskRelDir: "", UpdateType: "Deleted", IsDir: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 删除根失败: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if resDel.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, []string{"/movie-only"}) {
+			t.Fatalf("删除账号根目录应保留 /movie-only: res=%+v calls=%+v", resDel, calls)
+		}
+	})
+
+	t.Run("Issue #2: mapChangeWithRules 空 relPrefix 且空 taskRelDir 保留 target 为下界", func(t *testing.T) {
+		rules := parseStrmPathMaps("/115strm", realStrmDir)
+		p, root, ok := mapChangeWithRules("flat.strm", "", rules)
+		if !ok || p != "/115strm/flat.strm" || root != "/115strm" {
+			t.Fatalf("mapChangeWithRules = (%q, %q, %v), want (/115strm/flat.strm, /115strm, true)", p, root, ok)
+		}
+		got := consolidatePaths([]mappedChange{{path: p, updateType: "Created", mappedTaskRoot: root}})
+		if !slices.Equal(got, []string{"/115strm/flat.strm"}) {
+			t.Fatalf("平铺文件不应折叠为 /115strm: got=%v", got)
+		}
+	})
+
+	t.Run("Issue #3: 同名非 WebDAV 存储源在 accRoot==strmDir 或包含 strmDir 时发送 direct_storage_paths=false", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			accRoot string
+		}{
+			{"accRoot_equals_strmDir", realStrmDir},
+			{"accRoot_contains_strmDir", baseTmp},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reset(
+					[]Storage{{ID: 25, Name: "115strm", Type: "openlist", MountPath: ""}},
+					[]*domain.Account{
+						{ID: 1, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, tc.accRoot)},
+					},
+					"", false, nil,
+				)
+
+				res, err := svc.Refresh(ctx, RefreshRequest{
+					ConfigID:    cfgID,
+					Mode:        ModeStorage,
+					StorageID:   25,
+					ScanMode:    ScanModeIncremental,
+					HasUpstream: true,
+					Changes:     []PathChange{{RelPath: "云下载/黑客帝国/matrix.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+				})
+				if err != nil {
+					t.Fatalf("Refresh 失败: %v", err)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, []string{"/云下载/黑客帝国"}) {
+					t.Fatalf("路径异常: res=%+v calls=%+v", res, calls)
+				}
+				if rawVal, exists := calls[0].raw["direct_storage_paths"]; !exists || rawVal != false {
+					t.Fatalf("应显式发送 direct_storage_paths=false: raw=%+v", calls[0].raw)
+				}
+			})
+		}
+	})
+
+	t.Run("Issue #3: Priority 4 仅在实际剥离尾段时设置 direct_storage_paths=true", func(t *testing.T) {
+		reset(
+			[]Storage{
+				{ID: 26, Name: "外部网盘剥离", Type: "webdav", MountPath: "/remote/share/云下载"},
+				{ID: 27, Name: "外部网盘未剥离", Type: "webdav", MountPath: "/remote/other"},
+			},
+			nil, "", false, nil,
+		)
+
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   26,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/黑客帝国/matrix.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   27,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/黑客帝国/matrix.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) != 2 {
+			t.Fatalf("应发送 2 次请求: %+v", calls)
+		}
+		if !slices.Equal(calls[0].body.Paths, []string{"/黑客帝国"}) || calls[0].raw["direct_storage_paths"] != true {
+			t.Fatalf("剥离成功应设 direct_storage_paths=true: %+v", calls[0])
+		}
+		if !slices.Equal(calls[1].body.Paths, []string{"/云下载/黑客帝国"}) || calls[1].raw["direct_storage_paths"] != false {
+			t.Fatalf("未剥离应设 direct_storage_paths=false: %+v", calls[1])
+		}
+	})
+
+	t.Run("Issue #4b: /dav 与 /dav/<account> 过滤未暴露账号并传播配置读取错误", func(t *testing.T) {
+		accs := []*domain.Account{
+			{ID: 1, Name: "115", DriverType: "115_open", IsActive: true, Config: `{}`},
+			{ID: 2, Name: "115strm", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, realStrmDir)},
+			{ID: 3, Name: "movie-only", DriverType: "localfs", IsActive: true, Config: fmt.Sprintf(`{"root_path":%q}`, filepath.Join(realStrmDir, "云下载"))},
+		}
+
+		// 仅暴露 movie-only (ID=3)，/dav 应跳过被隐藏的 115strm 而匹配 movie-only
+		reset([]Storage{{ID: 28, Name: "115strm", Type: "webdav", MountPath: "/dav"}}, accs, "[3]", true, nil)
+		res, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   28,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/沙丘2/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		})
+		if err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		mu.Lock()
+		if res.Mode != "path" || len(calls) != 1 || !slices.Equal(calls[0].body.Paths, []string{"/movie-only/沙丘2"}) {
+			mu.Unlock()
+			t.Fatalf("应过滤隐藏账号 115strm 并使用暴露的 movie-only: res=%+v calls=%+v", res, calls)
+		}
+		mu.Unlock()
+
+		// 隐藏所有 localfs 账号，/dav 应跳过通知
+		reset([]Storage{{ID: 28, Name: "115strm", Type: "webdav", MountPath: "/dav"}}, accs, "[1]", true, nil)
+		resSkip, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   28,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/沙丘2/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		})
+		if err != nil || resSkip.Mode != "skipped" {
+			t.Fatalf("所有 localfs 账号隐藏时应跳过: res=%+v err=%v", resSkip, err)
+		}
+		mu.Lock()
+		if len(calls) != 0 {
+			mu.Unlock()
+			t.Fatalf("跳过时不应发送请求: %+v", calls)
+		}
+		mu.Unlock()
+
+		// /dav/movie-only 中 movie-only 被隐藏，不应按 movie-only 剥离 云下载
+		reset([]Storage{{ID: 29, Name: "movie-only", Type: "webdav", MountPath: "/dav/movie-only"}}, accs, "[1]", true, nil)
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   29,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/沙丘2/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		}); err != nil {
+			t.Fatalf("Refresh 失败: %v", err)
+		}
+		mu.Lock()
+		if len(calls) != 1 || !slices.Equal(calls[0].body.Paths, []string{"/云下载/沙丘2"}) {
+			mu.Unlock()
+			t.Fatalf("被隐藏的 /dav/movie-only 不应按 localfs 剥离前缀: %+v", calls)
+		}
+		mu.Unlock()
+
+		// Configs.Get 返回 DB 错误时必须直接返回错误，不猜测账号也不发 webhook
+		dbErr := errors.New("config db failed")
+		reset([]Storage{{ID: 28, Name: "115strm", Type: "webdav", MountPath: "/dav"}}, accs, "", false, dbErr)
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   28,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/沙丘2/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		}); !errors.Is(err, dbErr) {
+			t.Fatalf("Configs.Get 失败应返回原错误: got=%v", err)
+		}
+		mu.Lock()
+		if len(calls) != 0 {
+			mu.Unlock()
+			t.Fatalf("DB 失败时不应发送 webhook: %+v", calls)
+		}
+		mu.Unlock()
+
+		// webdav_exposed_accounts 为非法 JSON 时同样返回错误
+		reset([]Storage{{ID: 28, Name: "115strm", Type: "webdav", MountPath: "/dav"}}, accs, "not-json", true, nil)
+		if _, err := svc.Refresh(ctx, RefreshRequest{
+			ConfigID:    cfgID,
+			Mode:        ModeStorage,
+			StorageID:   28,
+			ScanMode:    ScanModeIncremental,
+			HasUpstream: true,
+			Changes:     []PathChange{{RelPath: "云下载/沙丘2/沙丘2.strm", TaskRelDir: "云下载", UpdateType: "Created"}},
+		}); err == nil || !strings.Contains(err.Error(), "invalid webdav_exposed_accounts") {
+			t.Fatalf("非法 JSON 应返回错误: got=%v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) != 0 {
+			t.Fatalf("配置损坏时不应发送 webhook: %+v", calls)
+		}
+	})
 }

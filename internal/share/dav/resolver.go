@@ -2,7 +2,10 @@ package dav
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,15 +26,20 @@ type Node struct {
 type Resolver struct {
 	files    *file.Service
 	accounts domain.AccountRepository
+	configs  domain.ConfigRepository
 	wc       *webdavCache
 }
 
 type accountListCacheKey struct{}
 
 type accountListCache struct {
-	once sync.Once
-	list []*domain.Account
-	err  error
+	once        sync.Once
+	list        []*domain.Account
+	err         error
+	exposedOnce sync.Once
+	exposedRaw  string
+	exposedOK   bool
+	exposedErr  error
 }
 
 func withAccountListCache(ctx context.Context) context.Context {
@@ -50,12 +58,59 @@ func (r *Resolver) listAccounts(ctx context.Context) ([]*domain.Account, error) 
 	return cache.list, cache.err
 }
 
-func NewResolver(files *file.Service, accounts domain.AccountRepository, wc *webdavCache) *Resolver {
+func NewResolver(files *file.Service, accounts domain.AccountRepository, configs domain.ConfigRepository, wc *webdavCache) *Resolver {
 	return &Resolver{
 		files:    files,
 		accounts: accounts,
+		configs:  configs,
 		wc:       wc,
 	}
+}
+
+func (r *Resolver) exposedAccountsConfig(ctx context.Context) (string, bool, error) {
+	if r.configs == nil {
+		return "", false, nil
+	}
+	cache, ok := ctx.Value(accountListCacheKey{}).(*accountListCache)
+	if !ok {
+		return r.configs.Get(ctx, configWebDAVExposedAccounts)
+	}
+	cache.exposedOnce.Do(func() {
+		cache.exposedRaw, cache.exposedOK, cache.exposedErr = r.configs.Get(ctx, configWebDAVExposedAccounts)
+	})
+	return cache.exposedRaw, cache.exposedOK, cache.exposedErr
+}
+
+func IsAccountExposedByRawConfig(raw string, ok bool, acc *domain.Account) (bool, error) {
+	if acc == nil || !acc.IsActive {
+		return false, nil
+	}
+	if !ok {
+		return true, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "*" {
+		return true, nil
+	}
+	var ids []int64
+	if err := json.Unmarshal([]byte(trimmed), &ids); err != nil {
+		return false, fmt.Errorf("invalid webdav_exposed_accounts: %w", err)
+	}
+	return slices.Contains(ids, acc.ID), nil
+}
+
+func (r *Resolver) isAccountExposed(ctx context.Context, acc *domain.Account) (bool, error) {
+	if acc == nil || !acc.IsActive {
+		return false, nil
+	}
+	if r.configs == nil {
+		return true, nil
+	}
+	v, ok, err := r.exposedAccountsConfig(ctx)
+	if err != nil {
+		return false, err
+	}
+	return IsAccountExposedByRawConfig(v, ok, acc)
 }
 
 func (r *Resolver) Resolve(ctx context.Context, webPath string) (*Node, error) {
@@ -97,7 +152,11 @@ func (r *Resolver) accountByName(ctx context.Context, name string) (*domain.Acco
 	}
 	want := strings.ToLower(strings.TrimSpace(name))
 	for _, acc := range list {
-		if !acc.IsActive {
+		exposed, err := r.isAccountExposed(ctx, acc)
+		if err != nil {
+			return nil, err
+		}
+		if !exposed {
 			continue
 		}
 		if strings.ToLower(acc.Name) == want {
@@ -119,7 +178,11 @@ func (r *Resolver) ListChildren(ctx context.Context, node *Node) ([]domain.FileI
 		}
 		out := make([]domain.FileItem, 0, len(list))
 		for _, acc := range list {
-			if !acc.IsActive {
+			exposed, err := r.isAccountExposed(ctx, acc)
+			if err != nil {
+				return nil, err
+			}
+			if !exposed {
 				continue
 			}
 			out = append(out, domain.FileItem{

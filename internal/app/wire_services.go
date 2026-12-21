@@ -193,6 +193,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 	})
 	guanyingSvc := guanying.New(guanying.Options{
 		Settings:     st.settings,
+		Configs:      st.store.Configs,
 		StrmDir:      cfg.StrmDir,
 		ListAccounts: st.store.Accounts.List,
 		Log:          logs.For(logx.ModuleSystem),

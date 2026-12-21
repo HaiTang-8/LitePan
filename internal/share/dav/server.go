@@ -25,10 +25,12 @@ import (
 )
 
 const (
-	configAdminUsername = "admin_username"
-	configAdminPassword = "admin_password"
-	configWebDAVEnabled = "webdav_enabled"
-	mountPrefix         = "/dav"
+	configAdminUsername         = "admin_username"
+	configAdminPassword         = "admin_password"
+	configWebDAVEnabled         = "webdav_enabled"
+	configWebDAVExposedAccounts = "webdav_exposed_accounts"
+	ConfigWebDAVExposedAccounts = configWebDAVExposedAccounts
+	mountPrefix                 = "/dav"
 )
 
 type Deps struct {
@@ -67,7 +69,7 @@ func New(d Deps) *Server {
 		log = slog.Default()
 	}
 	wc := newWebDAVCache(d.Cache, d.Settings, d.Files)
-	resolver := NewResolver(d.Files, d.Accounts, wc)
+	resolver := NewResolver(d.Files, d.Accounts, d.Configs, wc)
 	tmpDir := strings.TrimSpace(d.DataDir)
 	if tmpDir == "" {
 		tmpDir = os.TempDir()
@@ -105,9 +107,16 @@ func New(d Deps) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodOptions && !s.webdavEnabled(r.Context()) {
-		http.Error(w, "WebDAV 服务已关闭", http.StatusServiceUnavailable)
-		return
+	if r.Method != http.MethodOptions {
+		enabled, err := s.webdavEnabled(r.Context())
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		if !enabled {
+			http.Error(w, "WebDAV 服务已关闭", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if r.Method != http.MethodOptions && !s.credentialsConfigured(r.Context()) {
 		http.Error(w, "WebDAV 未启用：请先在管理后台完成管理员密码设置", http.StatusServiceUnavailable)
@@ -158,10 +167,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func normalizePropfindErrorResponse(w *bufferedResponseWriter, err error) {
-	if w == nil || w.statusCode != http.StatusMethodNotAllowed {
+	if w == nil {
+		return
+	}
+	if w.statusCode != http.StatusMethodNotAllowed && !(w.statusCode == http.StatusMultiStatus && err != nil) {
 		return
 	}
 	status, message := webDAVErrorResponse(err)
+	if w.header != nil {
+		w.header.Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	w.statusCode = status
 	w.body = []byte(message)
 }
@@ -251,19 +266,22 @@ func (s *Server) credentialsConfigured(ctx context.Context) bool {
 	return strings.HasPrefix(pass, "pbkdf2:") || strings.HasPrefix(pass, "scrypt:")
 }
 
-func (s *Server) webdavEnabled(ctx context.Context) bool {
+func (s *Server) webdavEnabled(ctx context.Context) (bool, error) {
 	if s.configs == nil {
-		return true
+		return true, nil
 	}
 	v, ok, err := s.configs.Get(ctx, configWebDAVEnabled)
-	if err != nil || !ok {
-		return true
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return true, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "0", "false", "no", "off":
-		return false
+		return false, nil
 	default:
-		return true
+		return true, nil
 	}
 }
 
@@ -306,6 +324,10 @@ func (s *Server) serveRead(w http.ResponseWriter, r *http.Request) bool {
 	reqPath := resourcePath(r)
 	node, err := s.resolver.Resolve(r.Context(), reqPath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			writeDomainErr(w, err)
+			return true
+		}
 		return false
 	}
 	if node.IsRoot || node.IsAccount || node.Item.IsDir {
