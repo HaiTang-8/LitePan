@@ -152,6 +152,18 @@ type RequestIntervalConsumer interface {
 	SetRequestIntervalGate(gate RequestIntervalGate)
 }
 
+// PickCodeStore 可选：按账号持久化 fileID -> pick_code 映射，避免进程重启后冷播多打一次 get_info。
+type PickCodeStore interface {
+	GetPickCode(fileID string) string
+	SetPickCode(fileID, pickCode string)
+	DeletePickCode(fileID string)
+}
+
+// PickCodeStoreConsumer 由需要跨重启复用 fileID -> pick_code 映射的驱动实现。
+type PickCodeStoreConsumer interface {
+	SetPickCodeStore(store PickCodeStore)
+}
+
 // Driver 最小契约：元信息 + 列目录；其余能力走可选接口。
 type Driver interface {
 	Meta

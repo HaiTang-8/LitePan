@@ -165,6 +165,9 @@ func encodeSnapshotValue(v any) (string, json.RawMessage, error) {
 	case domain.FileItem:
 		raw, err := json.Marshal(fileItemToDTO(t))
 		return "file_item", raw, err
+	case string:
+		raw, err := json.Marshal(t)
+		return "string", raw, err
 	default:
 		return "", nil, fmt.Errorf("unsupported snapshot value type %T", v)
 	}
@@ -188,6 +191,12 @@ func decodeSnapshotValue(kind string, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return dtoToFileItem(dto), nil
+	case "string":
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return nil, err
+		}
+		return s, nil
 	default:
 		return nil, fmt.Errorf("unsupported snapshot value kind %q", kind)
 	}

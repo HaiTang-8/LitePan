@@ -14,6 +14,7 @@ const (
 	prefixDir         = "dir"  // 目录列表
 	prefixFileInfo    = "file" // 单文件详情
 	prefixDownloadURL = "dl"   // 下载直链
+	prefixPickCode    = "pc"   // 文件 ID -> pick_code 映射
 )
 
 // CacheType 是元数据缓存键前缀类型。
@@ -21,6 +22,7 @@ type CacheType string
 
 const (
 	TypeDownloadURL CacheType = prefixDownloadURL
+	TypePickCode    CacheType = prefixPickCode
 )
 
 // 缓存值类型别名（键仍用 DirKey / FileInfoKey / DownloadURLKey 生成）。
@@ -76,6 +78,11 @@ func DownloadURLKey(accountID int64, fileID, ua string) string {
 // DownloadURLPrefix 某文件全部 UA 变体的键前缀，写操作失效时用 InvalidatePrefix。
 func DownloadURLPrefix(accountID int64, fileID string) string {
 	return prefixDownloadURL + sep + strconv.FormatInt(accountID, 10) + sep + fileID + sep
+}
+
+// PickCodeKey 持久化文件 ID -> pick_code 映射键（115 Open 等按 pick_code 换链的驱动复用）。
+func PickCodeKey(accountID int64, fileID string) string {
+	return prefixPickCode + sep + strconv.FormatInt(accountID, 10) + sep + fileID
 }
 
 // accountTypePrefixes 返回某账号在各缓存类型下的键前缀，用于按账号批量失效。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,36 +34,60 @@ func (d *Driver) ResolveDownload(ctx context.Context, req driver.DownloadRequest
 		return nil, domain.Errorf(domain.CodeValidation, "file_id 不能为空")
 	}
 
+	fetchFileInfo := func() (fileEntry, string, error) {
+		var info fileEntry
+		query := urlValues(map[string]string{"file_id": fileID})
+		if err := d.apiCall(ctx, http.MethodGet, pathFileInfo, query, nil, &info); err != nil {
+			return fileEntry{}, "", err
+		}
+		d.rememberPickCode(info)
+		pc := info.pickCode()
+		if pc == "" {
+			name := info.entryName()
+			if name == "" {
+				name = fileID
+			}
+			return fileEntry{}, "", domain.Errorf(domain.CodeDriverError, "文件 %s 缺少 pick_code，无法获取下载链接", name)
+		}
+		return info, pc, nil
+	}
+
 	var entry fileEntry
 	pickCode := d.cachedPickCode(fileID)
-	if pickCode == "" {
-		query := urlValues(map[string]string{"file_id": fileID})
-		if err := d.apiCall(ctx, http.MethodGet, pathFileInfo, query, nil, &entry); err != nil {
+	usedCached := pickCode != ""
+	if !usedCached {
+		var err error
+		entry, pickCode, err = fetchFileInfo()
+		if err != nil {
 			return nil, err
 		}
-		d.rememberPickCode(entry)
-		pickCode = entry.pickCode()
-	}
-	if pickCode == "" {
-		name := entry.entryName()
-		if name == "" {
-			name = fileID
-		}
-		return nil, domain.Errorf(domain.CodeDriverError, "文件 %s 缺少 pick_code，无法获取下载链接", name)
 	}
 
 	ua := strings.TrimSpace(req.UA)
 	if ua == "" {
 		ua = defaultUA
 	}
-	form := urlValues(map[string]string{"pick_code": pickCode})
-	var data json.RawMessage
-	if err := d.apiCallWithHeaders(ctx, http.MethodPost, pathDownload, nil, form, map[string]string{
-		"User-Agent": ua,
-	}, &data); err != nil {
-		return nil, err
+	fetchDownload := func(pc string) (string, int64, string, error) {
+		form := urlValues(map[string]string{"pick_code": pc})
+		var data json.RawMessage
+		if err := d.apiCallWithHeaders(ctx, http.MethodPost, pathDownload, nil, form, map[string]string{
+			"User-Agent": ua,
+		}, &data); err != nil {
+			return "", 0, "", err
+		}
+		return parseDownloadURL(data, fileID)
 	}
-	downloadURL, size, name, err := parseDownloadURL(data, fileID)
+
+	downloadURL, size, name, err := fetchDownload(pickCode)
+	if err != nil && usedCached && ctx.Err() == nil {
+		d.forgetPickCode(fileID)
+		freshEntry, freshPickCode, infoErr := fetchFileInfo()
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		entry = freshEntry
+		downloadURL, size, name, err = fetchDownload(freshPickCode)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +109,8 @@ func (d *Driver) ResolveDownload(ctx context.Context, req driver.DownloadRequest
 		Concurrency: downloadConcurrency,
 		// 跨盘传输使用大分片，降低长时下载的请求频率和换链压力。
 		TransferChunkSize: 128 << 20,
-		// redirect 与 proxy 共用临时直链有效期。
-		Expiration: downloadLinkTTL,
+		// redirect 与 proxy 共用临时直链有效期（优先按直链 t= 过期时间戳动态留出安全余量）。
+		Expiration: resolve115DownloadTTL(downloadURL, time.Now()),
 	}
 	if strings.EqualFold(strings.TrimSpace(d.add.DownloadMode), "proxy") {
 		info.Mode = domain.DownloadProxy
@@ -110,6 +135,45 @@ func buildDownloadHeaders(ua string) http.Header {
 	return h
 }
 
+const (
+	downloadLinkSafetyMargin = 10 * time.Minute
+	downloadLinkMaxTTL       = 45 * time.Minute
+)
+
+func resolve115DownloadTTL(rawURL string, now time.Time) time.Duration {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return downloadLinkTTL
+	}
+	rawExp := strings.TrimSpace(u.Query().Get("t"))
+	if rawExp == "" {
+		return downloadLinkTTL
+	}
+	sec, err := strconv.ParseInt(rawExp, 10, 64)
+	if err != nil || sec <= 0 {
+		return downloadLinkTTL
+	}
+	rawRemaining := time.Unix(sec, 0).Sub(now)
+	if rawRemaining <= 0 {
+		return time.Second
+	}
+	remaining := rawRemaining - downloadLinkSafetyMargin
+	if remaining <= downloadLinkTTL {
+		if rawRemaining <= downloadLinkTTL {
+			half := rawRemaining / 2
+			if half < time.Second {
+				return time.Second
+			}
+			return half
+		}
+		return downloadLinkTTL
+	}
+	if remaining > downloadLinkMaxTTL {
+		return downloadLinkMaxTTL
+	}
+	return remaining
+}
+
 func (d *Driver) rememberPickCode(entry fileEntry) {
 	id := entry.entryID()
 	pc := entry.pickCode()
@@ -125,6 +189,22 @@ func (d *Driver) rememberPickCode(entry fileEntry) {
 	}
 	d.pickBy[id] = pc
 	d.pickMu.Unlock()
+	if d.pickStore != nil {
+		d.pickStore.SetPickCode(id, pc)
+	}
+}
+
+func (d *Driver) forgetPickCode(fileID string) {
+	id := strings.TrimSpace(fileID)
+	if id == "" {
+		return
+	}
+	d.pickMu.Lock()
+	delete(d.pickBy, id)
+	d.pickMu.Unlock()
+	if d.pickStore != nil {
+		d.pickStore.DeletePickCode(id)
+	}
 }
 
 func (d *Driver) cachedPickCode(fileID string) string {
@@ -135,7 +215,24 @@ func (d *Driver) cachedPickCode(fileID string) string {
 	d.pickMu.RLock()
 	pc := d.pickBy[id]
 	d.pickMu.RUnlock()
-	return pc
+	if pc != "" {
+		return pc
+	}
+	if d.pickStore != nil {
+		if stored := strings.TrimSpace(d.pickStore.GetPickCode(id)); stored != "" {
+			d.pickMu.Lock()
+			if d.pickBy == nil {
+				d.pickBy = make(map[string]string)
+			}
+			if _, exists := d.pickBy[id]; !exists && len(d.pickBy) >= maxPickCodeCacheEntries {
+				clear(d.pickBy)
+			}
+			d.pickBy[id] = stored
+			d.pickMu.Unlock()
+			return stored
+		}
+	}
+	return ""
 }
 
 func (d *Driver) DeleteFiles(ctx context.Context, fileIDs []string) error {
@@ -155,6 +252,11 @@ func (d *Driver) DeleteFiles(ctx context.Context, fileIDs []string) error {
 			delete(d.pickBy, id)
 		}
 		d.pickMu.Unlock()
+		if d.pickStore != nil {
+			for _, id := range ids {
+				d.pickStore.DeletePickCode(id)
+			}
+		}
 	}
 	return err
 }

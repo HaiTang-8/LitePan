@@ -39,6 +39,8 @@ func estimatePayload(v any) int64 {
 		return downloadInfoPayload(t)
 	case PathMapEntry:
 		return pathMapPayload(t)
+	case string:
+		return int64(len(t))
 	case []byte:
 		return byteSlicePayload(t)
 	default:

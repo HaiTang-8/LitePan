@@ -164,7 +164,7 @@ func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core
 		CoverExtract:      coverExtractSvc,
 		DataDir:           cfg.DataDir,
 		StrmDir:           cfg.StrmDir,
-		OnSettingsUpdated: cacheSettingsHook(core.cache, st.settings, cfg.DataDir),
+		OnSettingsUpdated: cacheSettingsHook(core.cache, core.pickCache, st.settings, cfg.DataDir),
 	})
 
 	return &http.Server{
@@ -175,11 +175,11 @@ func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core
 	}, nil
 }
 
-func cacheSettingsHook(cacheSvc *cache.Service, settingsSvc *settings.Service, dataDir string) func(map[string]string) {
+func cacheSettingsHook(cacheSvc, pickCacheSvc *cache.Service, settingsSvc *settings.Service, dataDir string) func(map[string]string) {
 	return func(changed map[string]string) {
 		if !settingsTouchesCache(changed) {
 			return
 		}
-		applyCacheRuntime(cacheSvc, settingsSvc, dataDir)
+		applyCacheRuntime(cacheSvc, pickCacheSvc, settingsSvc, dataDir)
 	}
 }

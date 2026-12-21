@@ -12,7 +12,9 @@ const (
 )
 
 type Resolved struct {
-	File domain.FileItem
-	Link domain.DownloadInfo
-	Mode domain.DownloadMode
+	File            domain.FileItem
+	Link            domain.DownloadInfo
+	Mode            domain.DownloadMode
+	FileMetaFetched bool
+	Hooked          bool
 }

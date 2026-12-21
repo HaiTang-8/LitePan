@@ -27,8 +27,9 @@ type Driver struct {
 	token   string
 	refresh string
 
-	pickMu sync.RWMutex
-	pickBy map[string]string
+	pickMu    sync.RWMutex
+	pickBy    map[string]string
+	pickStore driver.PickCodeStore
 }
 
 var config = driver.Config{
@@ -69,6 +70,8 @@ func (d *Driver) SetAuthPersister(fn driver.AuthPersistFunc) { d.persist = fn }
 func (d *Driver) SetOAuthServer(baseURL string) { d.oauthBase = baseURL }
 
 func (d *Driver) SetRequestIntervalGate(gate driver.RequestIntervalGate) { d.intervalGate = gate }
+
+func (d *Driver) SetPickCodeStore(store driver.PickCodeStore) { d.pickStore = store }
 
 func (d *Driver) Init(ctx context.Context) error {
 	if d.client == nil {

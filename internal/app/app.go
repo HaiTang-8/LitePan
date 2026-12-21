@@ -46,6 +46,7 @@ type App struct {
 	settings         *settings.Service
 	bus              *eventbus.Bus
 	cache            *cache.Service
+	pickCache        *cache.Service
 	drivers          *driver.Manager
 	auth             *auth.Service
 	sched            *auth.Scheduler
@@ -130,6 +131,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		settings:         stBundle.settings,
 		bus:              core.bus,
 		cache:            core.cache,
+		pickCache:        core.pickCache,
 		drivers:          core.drivers,
 		auth:             core.auth,
 		sched:            core.sched,
@@ -275,8 +277,11 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if err != nil {
 		a.log.Warn("事件总线关闭异常", "err", err)
 	}
-	snapshotCacheOnShutdown(a.cache, a.settings, a.cfg.DataDir)
+	snapshotCacheOnShutdown(a.cache, a.pickCache, a.settings, a.cfg.DataDir)
 	a.cache.Close()
+	if a.pickCache != nil {
+		a.pickCache.Close()
+	}
 	a.drivers.Close(ctx)
 	if err := a.db.Close(); err != nil {
 		return fmt.Errorf("close db: %w", err)

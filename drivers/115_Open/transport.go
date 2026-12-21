@@ -328,17 +328,17 @@ func parseDownloadURL(raw json.RawMessage, fileID string) (url string, size int6
 		DownloadURL2 string          `json:"downloadUrl"`
 		Link         string          `json:"link"`
 		FileName     string          `json:"file_name"`
-		FileSize     int64           `json:"file_size"`
+		FileSize     flexNumber      `json:"file_size"`
 	}
 	if json.Unmarshal(raw, &direct) == nil {
 		for _, candidate := range []json.RawMessage{direct.URL} {
 			if u := extractURLValue(candidate); u != "" {
-				return u, direct.FileSize, direct.FileName, nil
+				return u, direct.FileSize.int64(), strings.TrimSpace(direct.FileName), nil
 			}
 		}
 		for _, s := range []string{direct.DownloadURL, direct.DownloadURL2, direct.Link} {
 			if u := cleanDownloadURL(s); u != "" {
-				return u, direct.FileSize, direct.FileName, nil
+				return u, direct.FileSize.int64(), strings.TrimSpace(direct.FileName), nil
 			}
 		}
 	}
@@ -362,22 +362,20 @@ func parseDownloadURL(raw json.RawMessage, fileID string) (url string, size int6
 }
 
 func parseDownloadEntry(raw json.RawMessage) (url string, size int64, name string, ok bool) {
+	var entry struct {
+		FileName string          `json:"file_name"`
+		FileSize flexNumber      `json:"file_size"`
+		URL      json.RawMessage `json:"url"`
+	}
+	if json.Unmarshal(raw, &entry) == nil {
+		if u := extractURLValue(entry.URL); u != "" {
+			return u, entry.FileSize.int64(), strings.TrimSpace(entry.FileName), true
+		}
+	}
 	if u := extractURLValue(raw); u != "" {
 		return u, 0, "", true
 	}
-	var entry struct {
-		FileName string          `json:"file_name"`
-		FileSize int64           `json:"file_size"`
-		URL      json.RawMessage `json:"url"`
-	}
-	if json.Unmarshal(raw, &entry) != nil {
-		return "", 0, "", false
-	}
-	u := extractURLValue(entry.URL)
-	if u == "" {
-		return "", 0, "", false
-	}
-	return u, entry.FileSize, entry.FileName, true
+	return "", 0, "", false
 }
 
 func extractURLValue(raw json.RawMessage) string {

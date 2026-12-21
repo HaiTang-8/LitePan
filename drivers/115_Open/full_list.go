@@ -33,7 +33,7 @@ func (d *Driver) ListAllFiles(ctx context.Context, rootID string) (driver.FullLi
 			return fullListPage{}, err
 		}
 		return page, nil
-	})
+	}, d.rememberPickCode)
 }
 
 type fullListPage struct {
@@ -43,7 +43,7 @@ type fullListPage struct {
 
 type fullListPageFetcher func(context.Context, int, int) (fullListPage, error)
 
-func collectFullListPages(ctx context.Context, fetch fullListPageFetcher) (driver.FullListResult, error) {
+func collectFullListPages(ctx context.Context, fetch fullListPageFetcher, onValidFile func(fileEntry)) (driver.FullListResult, error) {
 	var result driver.FullListResult
 	offset := 0
 	var expected *int64
@@ -107,6 +107,9 @@ func collectFullListPages(ctx context.Context, fetch fullListPageFetcher) (drive
 			if name == "" || parentID == "" || f.isDirectory() {
 				blockCleanup(fmt.Sprintf("偏移 %d 的条目 %s 缺少有效文件名或父目录，或返回了目录", offset, fileID))
 				continue
+			}
+			if onValidFile != nil {
+				onValidFile(f)
 			}
 			result.Entries = append(result.Entries, driver.FullListEntry{
 				FileID:   fileID,

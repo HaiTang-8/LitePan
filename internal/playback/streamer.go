@@ -38,9 +38,14 @@ func (s *Service) serveStream(w http.ResponseWriter, r *http.Request, req Reques
 	if partSize <= 0 {
 		partSize = defaultPartSize
 	}
-	size := res.File.Size
-	if size <= 0 && res.Link.Size > 0 {
+	var size int64
+	if res.Hooked {
 		size = res.Link.Size
+	} else {
+		size = res.File.Size
+		if size <= 0 && res.Link.Size > 0 {
+			size = res.Link.Size
+		}
 	}
 	if size <= 0 {
 		if probed, err := s.probeSizeViaRange0(r.Context(), lh); err == nil && probed > 0 {

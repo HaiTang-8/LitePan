@@ -92,7 +92,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, req Request,
 		return err
 	}
 	ua := r.UserAgent()
-	res, err := s.Resolve(r.Context(), req.AccountID, req.FileID, ua, false, intent.allowsPlaybackResolve())
+	playback := intent.allowsPlaybackResolve()
+	needMeta := intent.ForceProxy || !playback
+	res, err := s.resolve(r.Context(), req.AccountID, req.FileID, ua, false, playback, needMeta)
 	if err != nil {
 		return err
 	}
@@ -105,6 +107,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, req Request,
 		writeRedirect(w, r, res, intent)
 		return nil
 	}
+	if needsFileMeta(res) {
+		key := cache.DownloadURLKey(req.AccountID, req.FileID, resolveCacheVariant(ua, playback))
+		res, err = s.ensureFileMeta(r.Context(), req.AccountID, req.FileID, key, res)
+		if err != nil {
+			return err
+		}
+		if res.File.IsDir {
+			return domain.Errorf(domain.CodeValidation, "不能下载目录")
+		}
+	}
 	name := intent.FileName
 	if name == "" {
 		name = res.File.Name
@@ -114,14 +126,21 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, req Request,
 }
 
 func (s *Service) Resolve(ctx context.Context, accountID int64, fileID, ua string, refresh, playback bool) (Resolved, error) {
+	return s.resolve(ctx, accountID, fileID, ua, refresh, playback, true)
+}
+
+func (s *Service) resolve(ctx context.Context, accountID int64, fileID, ua string, refresh, playback, needFileMeta bool) (Resolved, error) {
 	if s.cache == nil {
-		return s.resolveFresh(ctx, accountID, fileID, ua, playback)
+		return s.resolveFresh(ctx, accountID, fileID, ua, playback, needFileMeta)
 	}
 
 	key := cache.DownloadURLKey(accountID, fileID, resolveCacheVariant(ua, playback))
 	if refresh {
 		s.cache.InvalidateKey(key)
 	} else if res, ok := cache.GetAs[Resolved](s.cache, key); ok {
+		if needFileMeta && needsFileMeta(res) {
+			return s.ensureFileMeta(ctx, accountID, fileID, key, res)
+		}
 		return res, nil
 	}
 
@@ -131,7 +150,7 @@ func (s *Service) Resolve(ctx context.Context, accountID int64, fileID, ua strin
 				return cached, nil
 			}
 		}
-		fresh, err := s.resolveFresh(callCtx, accountID, fileID, ua, playback)
+		fresh, err := s.resolveFresh(callCtx, accountID, fileID, ua, playback, needFileMeta)
 		if err != nil {
 			return Resolved{}, err
 		}
@@ -145,6 +164,9 @@ func (s *Service) Resolve(ctx context.Context, accountID int64, fileID, ua strin
 	if err != nil {
 		return Resolved{}, err
 	}
+	if needFileMeta && needsFileMeta(res) {
+		return s.ensureFileMeta(ctx, accountID, fileID, key, res)
+	}
 	return res, nil
 }
 
@@ -156,17 +178,82 @@ func resolveCacheVariant(ua string, playback bool) string {
 	return ua + "\x00original"
 }
 
-func (s *Service) resolveFresh(ctx context.Context, accountID int64, fileID, ua string, playback bool) (Resolved, error) {
+func needsFileMeta(res Resolved) bool {
+	return !res.FileMetaFetched && (res.File.Name == "" || res.File.Size <= 0)
+}
+
+func (s *Service) ensureFileMeta(ctx context.Context, accountID int64, fileID, key string, res Resolved) (Resolved, error) {
+	if !needsFileMeta(res) {
+		return res, nil
+	}
+	load := func(callCtx context.Context) (Resolved, error) {
+		if s.cache != nil && key != "" {
+			if cached, ok := cache.GetAs[Resolved](s.cache, key); ok && !needsFileMeta(cached) {
+				return cached, nil
+			}
+		}
+		updated := res
+		err := s.exec.Run(callCtx, accountID, func(drv driver.Driver) error {
+			if info, ok := drv.(driver.InfoGetter); ok {
+				got, err := info.GetFileInfo(callCtx, fileID)
+				if err != nil {
+					return err
+				}
+				if got != nil {
+					updated.File = *got
+				}
+				if updated.File.Size <= 0 && updated.Link.Size > 0 {
+					updated.File.Size = updated.Link.Size
+				}
+				if updated.File.Name == "" && updated.Link.FileName != "" {
+					updated.File.Name = updated.Link.FileName
+				}
+			}
+			updated.FileMetaFetched = true
+			return nil
+		})
+		if err != nil {
+			return Resolved{}, err
+		}
+		if s.cache != nil && key != "" {
+			if latest, ok := cache.GetAs[Resolved](s.cache, key); ok && latest.Link.URL != updated.Link.URL {
+				if latest.FileMetaFetched {
+					return latest, nil
+				}
+				latest.File = updated.File
+				latest.FileMetaFetched = true
+				updated = latest
+			}
+			ttl, ok := s.cache.RemainingTTL(key)
+			if !ok || ttl <= 0 {
+				ttl = updated.Link.Expiration
+				if ttl <= 0 {
+					ttl = defaultLinkTTL
+				}
+			}
+			cache.SetAs(s.cache, key, updated, ttl)
+		}
+		return updated, nil
+	}
+	if s.cache == nil || key == "" {
+		return load(ctx)
+	}
+	return cache.CoalesceAs[Resolved](ctx, s.cache, key+"\x00meta", load)
+}
+
+func (s *Service) resolveFresh(ctx context.Context, accountID int64, fileID, ua string, playback, needFileMeta bool) (Resolved, error) {
 	var res Resolved
 	err := s.exec.Run(ctx, accountID, func(drv driver.Driver) error {
 		file := domain.FileItem{ID: fileID}
 		var link *domain.DownloadInfo
+		hooked := false
 		if s.resolveHook != nil {
 			if info, handled, err := s.resolveHook(ctx, accountID, drv.Config().Name, fileID, ua, playback); handled {
 				if err != nil {
 					return err
 				}
 				link = info
+				hooked = true
 			}
 		}
 		if link == nil {
@@ -189,13 +276,17 @@ func (s *Service) resolveFresh(ctx context.Context, accountID int64, fileID, ua 
 		if file.Name == "" && link.FileName != "" {
 			file.Name = link.FileName
 		}
-		if file.Name == "" || file.Size <= 0 {
+		fileMetaFetched := file.Name != "" && file.Size > 0
+		shouldFetchMeta := needFileMeta || link.Mode != domain.DownloadRedirect || link.ForceProxy
+		if shouldFetchMeta && !fileMetaFetched {
 			if info, ok := drv.(driver.InfoGetter); ok {
 				got, err := info.GetFileInfo(ctx, fileID)
 				if err != nil {
 					return err
 				}
-				file = *got
+				if got != nil {
+					file = *got
+				}
 				if file.Size <= 0 && link.Size > 0 {
 					file.Size = link.Size
 				}
@@ -203,12 +294,19 @@ func (s *Service) resolveFresh(ctx context.Context, accountID int64, fileID, ua 
 					file.Name = link.FileName
 				}
 			}
+			fileMetaFetched = true
 		}
 		mode := link.Mode
 		if mode == domain.DownloadRedirect && link.ForceProxy {
 			mode = domain.DownloadProxy
 		}
-		res = Resolved{File: file, Link: *link, Mode: mode}
+		res = Resolved{
+			File:            file,
+			Link:            *link,
+			Mode:            mode,
+			FileMetaFetched: fileMetaFetched,
+			Hooked:          hooked,
+		}
 		return nil
 	})
 	return res, err

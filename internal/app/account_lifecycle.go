@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"litepan/internal/cache"
 	"litepan/internal/cacheretention"
 	"litepan/internal/domain"
 	"litepan/internal/favorites"
@@ -17,6 +18,7 @@ import (
 )
 
 type accountLifecycle struct {
+	pickCache *cache.Service
 	fuse      *fusemount.Service
 	readCache *fusereadcache.Service
 	strm      *strm.Coordinator
@@ -56,6 +58,9 @@ func (a accountLifecycle) OnAccountEnabled(ctx context.Context, accountID int64)
 func (a accountLifecycle) OnAccountDeleted(ctx context.Context, accountID int64) error {
 	if accountID <= 0 {
 		return nil
+	}
+	if a.pickCache != nil {
+		a.pickCache.InvalidateAccountType(accountID, cache.TypePickCode)
 	}
 	if a.fuse != nil {
 		if err := a.fuse.OnAccountDeleted(ctx, accountID); err != nil {

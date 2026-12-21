@@ -20,9 +20,10 @@ type Manager struct {
 	settings       domain.ConfigRepository
 	log            *slog.Logger
 	delays         *DelayController
-	onAuthPersist  func(ctx context.Context, accountID int64)
-	authInitialize func(context.Context, int64, func(context.Context) error) error
-	authRefresh    func(context.Context, int64, Driver, func(context.Context) (RefreshOutcome, error)) error
+	onAuthPersist   func(ctx context.Context, accountID int64)
+	authInitialize  func(context.Context, int64, func(context.Context) error) error
+	authRefresh     func(context.Context, int64, Driver, func(context.Context) (RefreshOutcome, error)) error
+	pickCodeFactory func(accountID int64) PickCodeStore
 
 	mu        sync.Mutex
 	instances map[int64]*managedInstance
@@ -56,6 +57,11 @@ func (m *Manager) SetAuthPersistHook(fn func(ctx context.Context, accountID int6
 // SetAuthGuards 在装配时注入账号初始化与内联刷新的统一认证控制。
 func (m *Manager) SetAuthGuards(initialize func(context.Context, int64, func(context.Context) error) error, refresh func(context.Context, int64, Driver, func(context.Context) (RefreshOutcome, error)) error) {
 	m.authInitialize, m.authRefresh = initialize, refresh
+}
+
+// SetPickCodeStoreFactory 注入按账号隔离的持久化 pick_code 缓存工厂。
+func (m *Manager) SetPickCodeStoreFactory(fn func(accountID int64) PickCodeStore) {
+	m.pickCodeFactory = fn
 }
 
 // Get 返回账号对应的驱动实例：配置未变则复用，变了则重建。
@@ -126,6 +132,9 @@ func (m *Manager) buildDriver(ctx context.Context, accountID int64, acc *domain.
 	applyOAuth(ctx, drv, m.oauthServerURL)
 	if c, ok := drv.(RequestIntervalConsumer); ok {
 		c.SetRequestIntervalGate(m.delays.Gate(accountID))
+	}
+	if c, ok := drv.(PickCodeStoreConsumer); ok && m.pickCodeFactory != nil {
+		c.SetPickCodeStore(m.pickCodeFactory(accountID))
 	}
 	m.injectAuth(ctx, accountID, drv)
 	if c, ok := drv.(AuthRefreshConsumer); ok && m.authRefresh != nil {

@@ -124,6 +124,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 	fuseSvc.Register(core.bus)
 	_ = fuseSvc.PrepareMountRoot()
 	lifecycle := &accountLifecycle{
+		pickCache: core.pickCache,
 		fuse:      fuseSvc,
 		readCache: fuseReadCache,
 		strm:      coord,
