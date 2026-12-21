@@ -31,6 +31,7 @@ const (
 	KeyAnnouncementReadVersion     = "announcement_read_version"
 	KeyEmbyEnabled                 = "emby_enabled"
 	KeyEmbyProxyInstances          = "emby_proxy_instances"
+	KeyGuanyingInstances           = "guanying_instances"
 	KeyFnosEnabled                 = "fnos_enabled"
 	KeyFnosName                    = "fnos_name"
 	KeyFnosURL                     = "fnos_url"
@@ -191,6 +192,7 @@ func defaultSpecs() []Spec {
 		intSpec(KeyLogRetentionDays, "system", "日志保留天数", "按天落盘日志的保留期。自动清理与日志页手动清理都会按该天数删除更早的旧日志。", "30", "天", 1, 365),
 		{Key: KeyEmbyEnabled, Type: TypeBool, Default: "false", Hidden: true},
 		{Key: KeyEmbyProxyInstances, Type: TypeString, Default: "[]", Sensitive: true, Hidden: true},
+		{Key: KeyGuanyingInstances, Type: TypeString, Default: "[]", Sensitive: true, Hidden: true},
 		boolSpec(KeyFnosEnabled, "fnos", "启用飞牛影视反代", "开启后且填写反代端口时，LitePan 会启动飞牛影视反代服务。", "false"),
 		stringSpec(KeyFnosName, "fnos", "飞牛影视配置名称", "飞牛影视反代配置的名称，仅用于界面区分。", "飞牛影视"),
 		stringSpec(KeyFnosURL, "fnos", "飞牛影视地址", "飞牛影视服务地址，默认端口 8005，例如 http://192.168.1.10:8005。", ""),

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"litepan/internal/domain"
+	"litepan/internal/guanying"
 	"litepan/internal/strmscrape"
 )
 
@@ -104,6 +105,27 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 			if s.emby == nil || !s.hasEmbyConfig(params.configID) {
 				issues = append(issues, ValidationIssue{Level: "error", Message: "所选 Emby/Jellyfin 配置不存在", ActionIndex: index, ActionType: action.Type})
 			}
+		case domain.AutomationActionGuanyingRefresh:
+			params := parseGuanyingRefreshActionParams(action.Params)
+			if params.mode != guanying.ModeStorage && params.mode != guanying.ModeGlobal {
+				issues = append(issues, ValidationIssue{Level: "error", Message: "观影执行范围无效", ActionIndex: index, ActionType: action.Type})
+				continue
+			}
+			if params.mode == guanying.ModeStorage && params.storageID <= 0 {
+				issues = append(issues, ValidationIssue{Level: "error", Message: "请选择观影目标存储源", ActionIndex: index, ActionType: action.Type})
+				continue
+			}
+			if params.invalidScanMode {
+				issues = append(issues, ValidationIssue{Level: "error", Message: "观影扫描方式无效", ActionIndex: index, ActionType: action.Type})
+				continue
+			}
+			if params.invalidFallbackMode {
+				issues = append(issues, ValidationIssue{Level: "error", Message: "观影增量降级策略无效", ActionIndex: index, ActionType: action.Type})
+				continue
+			}
+			if s.guanying == nil || !s.hasGuanyingConfig(params.configID) {
+				issues = append(issues, ValidationIssue{Level: "error", Message: "所选观影配置不存在", ActionIndex: index, ActionType: action.Type})
+			}
 		case domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata:
 			if s.fnos == nil || !s.fnos.ManagementConfigured() {
 				issues = append(issues, ValidationIssue{Level: "error", Message: "请先在飞牛影视反代中配置管理权限", ActionIndex: index, ActionType: action.Type})
@@ -179,6 +201,19 @@ func (s *Service) appendOrganizeStrmIssues(
 
 func (s *Service) hasEmbyConfig(id string) bool {
 	configs := s.emby.Snapshots(nil)
+	if id == "" {
+		return len(configs) > 0
+	}
+	for _, cfg := range configs {
+		if cfg.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) hasGuanyingConfig(id string) bool {
+	configs := s.guanying.Snapshots()
 	if id == "" {
 		return len(configs) > 0
 	}
@@ -310,7 +345,7 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 		}
 		in.Actions[i].Type = strings.TrimSpace(in.Actions[i].Type)
 		switch in.Actions[i].Type {
-		case domain.AutomationActionOrganize, domain.AutomationActionStrm, domain.AutomationActionStrmScrape, domain.AutomationActionCacheClear, domain.AutomationActionDelay, domain.AutomationActionEmbyRefresh, domain.AutomationActionEmbyCompleteMediaInfo, domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata:
+		case domain.AutomationActionOrganize, domain.AutomationActionStrm, domain.AutomationActionStrmScrape, domain.AutomationActionCacheClear, domain.AutomationActionDelay, domain.AutomationActionEmbyRefresh, domain.AutomationActionEmbyCompleteMediaInfo, domain.AutomationActionGuanyingRefresh, domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata:
 		default:
 			return in, domain.Errorf(domain.CodeValidation, "存在不支持的动作")
 		}

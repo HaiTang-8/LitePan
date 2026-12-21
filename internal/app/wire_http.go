@@ -150,6 +150,7 @@ func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core
 		Fuse:              svc.fuse,
 		CrossTransfer:     svc.crossTransfer,
 		EmbyProxy:         svc.embyProxy,
+		Guanying:          svc.guanying,
 		FnosProxy:         svc.fnosProxy,
 		QuarkTV:           svc.quarktv,
 		ApiKeys:           apiKeySvc,

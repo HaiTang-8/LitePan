@@ -3,6 +3,7 @@ package automation
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -76,6 +77,36 @@ func anyInt(v any) int {
 	case string:
 		var n int
 		_, _ = fmt.Sscanf(strings.TrimSpace(got), "%d", &n)
+		return n
+	default:
+		return 0
+	}
+}
+
+func anyInt64(v any) int64 {
+	switch got := v.(type) {
+	case int:
+		return int64(got)
+	case int64:
+		return got
+	case int32:
+		return int64(got)
+	case uint:
+		return int64(got)
+	case uint64:
+		return int64(got)
+	case float64:
+		return int64(got)
+	case float32:
+		return int64(got)
+	case json.Number:
+		n, _ := got.Int64()
+		return n
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(got), 10, 64)
+		if err != nil {
+			return 0
+		}
 		return n
 	default:
 		return 0

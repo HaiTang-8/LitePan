@@ -11,6 +11,13 @@ import {
   type EmbyConfigUpdate,
 } from "@/api/emby";
 import { fetchFnosConfig, saveFnosConfig, saveFnosManagement, testFnosConfig, testFnosManagement } from "@/api/fnos";
+import {
+  fetchGuanyingConfigs,
+  saveGuanyingConfigs,
+  testGuanyingConfig,
+  type GuanyingConfig,
+  type GuanyingConfigUpdate,
+} from "@/api/guanying";
 import { confirm } from "@/composables/useConfirm";
 import { copyTextToClipboard, toast } from "@/composables/useToast";
 import AppButton from "@/components/base/AppButton.vue";
@@ -450,6 +457,189 @@ async function setFnosEnabled(enabled: boolean) {
   }
 }
 
+/* ── 观影联动（多配置，原生 Webhook） ── */
+const guanyingConfigs = ref<GuanyingConfig[]>([]);
+const guanyingOpen = ref(false);
+const guanyingSelectedID = ref("");
+const guanyingSaving = ref(false);
+const guanyingTesting = ref(false);
+
+function emptyGuanyingDraft(name = "") {
+  return {
+    name,
+    server_url: "",
+    token: "",
+    strm_path_maps: "",
+  };
+}
+
+const guanyingDraft = reactive<Record<string, string>>(emptyGuanyingDraft());
+const selectedGuanying = computed(() => guanyingConfigs.value.find((item) => item.id === guanyingSelectedID.value) || null);
+
+const guanyingItems = computed<ProxyWorkspaceItem[]>(() =>
+  guanyingConfigs.value.map((item) => ({
+    id: item.id,
+    name: item.name,
+    running: Boolean(item.server_url && item.has_token),
+    subtitle: item.server_url || "未配置地址",
+  })),
+);
+
+const guanyingFields: ProxyField[] = [
+  {
+    key: "server_url",
+    label: "观影服务地址",
+    placeholder: "http://192.168.1.10:8080",
+    helpTitle: "观影服务地址说明",
+    helpBody: "你的观影服务端访问地址，例如 <code>http://192.168.1.10:8080</code>，需确保 LitePan 所在网络可以访问。",
+  },
+  {
+    key: "token",
+    label: "Webhook 令牌",
+    type: "password",
+    placeholder: "gy_whk_...",
+    helpTitle: "Webhook 令牌说明",
+    helpBody: "在观影「设置 → Webhook 联动」中生成的 <code>gy_whk_...</code> 令牌。已保存的令牌会显示为掩码，无需重复输入。",
+  },
+  {
+    key: "strm_path_maps",
+    label: "路径前缀覆盖（可选）",
+    placeholder: "默认留空（自动按 WebDAV 目录换算）",
+    helpTitle: "路径前缀覆盖说明",
+    helpBody: "一般保持留空，LitePan 会结合观影存储源的 WebDAV 挂载目录自动换算相对路径。<br>仅在挂载子目录或自定义映射时填写，多个规则用分号隔开。",
+  },
+];
+
+function loadGuanyingDraft(config: GuanyingConfig) {
+  Object.assign(guanyingDraft, {
+    name: config.name,
+    server_url: config.server_url,
+    token: config.token || (config.has_token ? "********" : ""),
+    strm_path_maps: config.strm_path_maps || "",
+  });
+}
+
+function openGuanying() {
+  guanyingOpen.value = true;
+  if (guanyingConfigs.value.length) {
+    guanyingSelectedID.value = guanyingConfigs.value[0].id;
+    loadGuanyingDraft(guanyingConfigs.value[0]);
+  } else {
+    guanyingSelectedID.value = "";
+    Object.assign(guanyingDraft, emptyGuanyingDraft("观影服务"));
+  }
+}
+
+function selectGuanying(id: string) {
+  const config = guanyingConfigs.value.find((item) => item.id === id);
+  if (!config) return;
+  guanyingSelectedID.value = id;
+  loadGuanyingDraft(config);
+}
+
+function addGuanying() {
+  guanyingSelectedID.value = "";
+  Object.assign(
+    guanyingDraft,
+    emptyGuanyingDraft(guanyingConfigs.value.length ? `观影服务 ${guanyingConfigs.value.length + 1}` : "观影服务"),
+  );
+}
+
+function guanyingUpdatesFromConfigs(configs: GuanyingConfig[]): GuanyingConfigUpdate[] {
+  return configs.map((item) => ({
+    id: item.id,
+    name: item.name,
+    server_url: item.server_url,
+    token: item.token || (item.has_token ? "********" : ""),
+    strm_path_maps: item.strm_path_maps || "",
+  }));
+}
+
+async function persistGuanying(items: GuanyingConfigUpdate[], message: string) {
+  guanyingSaving.value = true;
+  try {
+    const state = await saveGuanyingConfigs(items);
+    guanyingConfigs.value = state.items || [];
+    toast.success(message);
+    return true;
+  } catch (error) {
+    toast.error(getApiErrorMessage(error, "保存观影联动配置失败"));
+    return false;
+  } finally {
+    guanyingSaving.value = false;
+  }
+}
+
+async function saveGuanying() {
+  const editing = guanyingConfigs.value.find((item) => item.id === guanyingSelectedID.value);
+  if (!guanyingDraft.name.trim() || !guanyingDraft.server_url.trim() || (!guanyingDraft.token.trim() && !editing?.has_token)) {
+    toast.error("请填写配置名称、观影服务地址和 Webhook 令牌");
+    return;
+  }
+  const items = guanyingUpdatesFromConfigs(guanyingConfigs.value);
+  const next: GuanyingConfigUpdate = {
+    name: guanyingDraft.name,
+    server_url: guanyingDraft.server_url,
+    token: guanyingDraft.token,
+    strm_path_maps: guanyingDraft.strm_path_maps,
+  };
+  if (editing) {
+    next.id = editing.id;
+    const index = items.findIndex((item) => item.id === editing.id);
+    items[index] = next;
+  } else {
+    items.push(next);
+  }
+  if (await persistGuanying(items, editing ? "观影联动配置已保存" : "观影联动配置已添加")) {
+    if (editing) {
+      guanyingSelectedID.value = editing.id;
+    } else {
+      const saved = guanyingConfigs.value.find((item) => item.name === next.name && item.server_url === next.server_url) || guanyingConfigs.value[0];
+      guanyingSelectedID.value = saved?.id || "";
+    }
+    guanyingOpen.value = false;
+  }
+}
+
+async function testGuanying() {
+  guanyingTesting.value = true;
+  try {
+    const res = await testGuanyingConfig({
+      id: guanyingSelectedID.value || undefined,
+      name: guanyingDraft.name,
+      server_url: guanyingDraft.server_url,
+      token: guanyingDraft.token,
+      strm_path_maps: guanyingDraft.strm_path_maps,
+    });
+    toast.success(`观影连接成功，发现 ${res.storage_count ?? 0} 个可用存储源`);
+  } catch (error) {
+    toast.error(getApiErrorMessage(error, "观影连接失败"));
+  } finally {
+    guanyingTesting.value = false;
+  }
+}
+
+async function deleteGuanying() {
+  const config = selectedGuanying.value;
+  if (!config) return;
+  const ok = await confirm({
+    title: "删除观影联动配置？",
+    message: `将删除「${config.name}」。引用它的自动联动需要重新选择观影配置。`,
+    confirmText: "确认删除",
+    cancelText: "取消",
+    danger: true,
+  }).catch(() => false);
+  if (!ok) return;
+  await persistGuanying(guanyingUpdatesFromConfigs(guanyingConfigs.value.filter((item) => item.id !== config.id)), "观影联动配置已删除");
+  if (guanyingConfigs.value.length) {
+    guanyingSelectedID.value = guanyingConfigs.value[0].id;
+    loadGuanyingDraft(guanyingConfigs.value[0]);
+  } else {
+    guanyingSelectedID.value = "";
+    Object.assign(guanyingDraft, emptyGuanyingDraft("观影服务"));
+  }
+}
+
 /* ── 通用 ── */
 function resolveProxyURL(proxyURL: string, port: string) {
   const value = port.trim();
@@ -473,13 +663,26 @@ async function copyEndpoint(proxyURL: string, port: string, running: boolean) {
 }
 
 onMounted(async () => {
-  try {
-    const [emby, fnos] = await Promise.all([fetchEmbyConfigs(), fetchFnosConfig()]);
-    embyEnabled.value = Boolean(emby.enabled);
-    embyConfigs.value = emby.items || [];
-    applyFnos(fnos);
-  } catch (error) {
-    toast.error(getApiErrorMessage(error, "加载反代配置失败"));
+  const [embyRes, fnosRes, guanyingRes] = await Promise.allSettled([
+    fetchEmbyConfigs(),
+    fetchFnosConfig(),
+    fetchGuanyingConfigs(),
+  ]);
+  if (embyRes.status === "fulfilled") {
+    embyEnabled.value = Boolean(embyRes.value.enabled);
+    embyConfigs.value = embyRes.value.items || [];
+  }
+  if (fnosRes.status === "fulfilled") {
+    applyFnos(fnosRes.value);
+  }
+  if (embyRes.status === "rejected" || fnosRes.status === "rejected") {
+    const firstError = embyRes.status === "rejected" ? embyRes.reason : (fnosRes as PromiseRejectedResult).reason;
+    toast.error(getApiErrorMessage(firstError, "加载反代配置失败"));
+  }
+  if (guanyingRes.status === "fulfilled") {
+    guanyingConfigs.value = guanyingRes.value.items || [];
+  } else {
+    toast.error(getApiErrorMessage(guanyingRes.reason, "加载观影联动配置失败"));
   }
 });
 </script>
@@ -523,6 +726,23 @@ onMounted(async () => {
       解决Vidhub、Senplayer、爆米花等第三方播放器添加飞牛影视源后，无法播放STRM的问题。
       <template #actions>
         <AppButton size="sm" variant="secondary" @click="fnosOpen = true">配置反代</AppButton>
+      </template>
+    </ToolCard>
+
+    <ToolCard
+      v-show="matches('观影联动')"
+      :enabled="guanyingConfigs.length > 0"
+      name="观影联动"
+      driver="Webhook 原生直连 · 自动路径换算"
+      logo-src="/logos/guanying.svg"
+      logo-fit="contain"
+      logo-alt="观影"
+      :stat-value="guanyingConfigs.length"
+      stat-label="个配置"
+    >
+      原生对接观影服务端 Webhook，按 STRM 变动路径自动换算 WebDAV 相对目录并触发增量刮削，无需配置反代端口与路径前缀映射。
+      <template #actions>
+        <AppButton size="sm" variant="secondary" @click="openGuanying">配置联动</AppButton>
       </template>
     </ToolCard>
 
@@ -586,6 +806,31 @@ onMounted(async () => {
         </AppButton>
       </template>
     </ProxyWorkspace>
+
+    <ProxyWorkspace
+      v-model="guanyingDraft"
+      :open="guanyingOpen"
+      title="观影联动配置"
+      caption=""
+      icon="hand-play"
+      subtitle="Webhook 原生直连 · 自动路径换算"
+      :items="guanyingItems"
+      :selected-id="guanyingSelectedID"
+      :fields="guanyingFields"
+      name-placeholder="例如：家庭观影"
+      :show-entry="false"
+      :show-refresh="false"
+      :testing="guanyingTesting"
+      :saving="guanyingSaving"
+      :deletable="Boolean(selectedGuanying)"
+      :addable="true"
+      @select="selectGuanying"
+      @add="addGuanying"
+      @remove="deleteGuanying"
+      @test="testGuanying"
+      @save="saveGuanying"
+      @cancel="guanyingOpen = false"
+    />
 
     <AppModal :open="fnosManagementOpen" size="sm" title="飞牛影视管理权限" @close="fnosManagementOpen = false">
       <div class="management-form">

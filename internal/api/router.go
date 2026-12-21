@@ -38,6 +38,7 @@ import (
 	"litepan/internal/file"
 	"litepan/internal/fnosproxy"
 	"litepan/internal/fusemount"
+	"litepan/internal/guanying"
 	"litepan/internal/logx"
 	"litepan/internal/mediaorganize"
 	"litepan/internal/notification"
@@ -83,6 +84,7 @@ type Deps struct {
 	Fuse              *fusemount.Service
 	CrossTransfer     *crosstransfer.Service
 	EmbyProxy         *embyproxy.Service
+	Guanying          *guanying.Service
 	FnosProxy         *fnosproxy.Service
 	QuarkTV           *quarktv.Service
 	ApiKeys           *apikey.Service
@@ -126,6 +128,7 @@ type Handler struct {
 	fuse              *fusemount.Service
 	crossTransfer     *crosstransfer.Service
 	embyProxy         *embyproxy.Service
+	guanying          *guanying.Service
 	fnosProxy         *fnosproxy.Service
 	quarktv           *quarktv.Service
 	apiKeys           *apikey.Service
@@ -178,6 +181,7 @@ func NewRouter(d Deps) http.Handler {
 		fuse:              d.Fuse,
 		crossTransfer:     d.CrossTransfer,
 		embyProxy:         d.EmbyProxy,
+		guanying:          d.Guanying,
 		fnosProxy:         d.FnosProxy,
 		quarktv:           d.QuarkTV,
 		apiKeys:           d.ApiKeys,
@@ -291,6 +295,11 @@ func NewRouter(d Deps) http.Handler {
 				r.Post("/emby/test", h.testEmbyConfig)
 				r.Get("/emby/libraries", h.listEmbyLibraries)
 				r.Post("/emby/refresh", h.refreshEmbyLibrary)
+				r.Get("/guanying/configs", h.listGuanyingConfigs)
+				r.Put("/guanying/configs", h.replaceGuanyingConfigs)
+				r.Post("/guanying/test", h.testGuanyingConfig)
+				r.Get("/guanying/storages", h.listGuanyingStorages)
+				r.Post("/guanying/refresh", h.refreshGuanying)
 				r.Get("/fnos/config", h.getFnosConfig)
 				r.Put("/fnos/config", h.updateFnosConfig)
 				r.Post("/fnos/test", h.testFnosConfig)

@@ -10,6 +10,7 @@ import (
 
 	"litepan/internal/domain"
 	"litepan/internal/embyproxy"
+	"litepan/internal/guanying"
 	"litepan/internal/strm"
 	"litepan/internal/strmscrape"
 )
@@ -74,6 +75,10 @@ func (t *runChangeTracker) markConsumed(targetKey string, seq int) {
 
 func embyChangeTargetKey(params embyRefreshActionParams) string {
 	return params.configID + "|" + params.mode + "|" + params.libraryID
+}
+
+func guanyingChangeTargetKey(params guanyingRefreshActionParams) string {
+	return "guanying|" + params.configID + "|" + params.mode + "|" + strconv.FormatInt(params.storageID, 10)
 }
 
 func (s *Service) RunAsync(ctx context.Context, id int64, triggerSource string) (map[string]any, error) {
@@ -205,6 +210,8 @@ func (s *Service) executeActionWithTracker(ctx context.Context, action preparedA
 		return s.runEmbyRefresh(ctx, parseEmbyRefreshActionParams(action.Params), tracker)
 	case domain.AutomationActionEmbyCompleteMediaInfo:
 		return s.runEmbyCompleteMediaInfo(ctx, parseEmbyActionParams(action.Params))
+	case domain.AutomationActionGuanyingRefresh:
+		return s.runGuanyingRefresh(ctx, parseGuanyingRefreshActionParams(action.Params), tracker)
 	case domain.AutomationActionFnosScan:
 		return s.runFnosLibraryAction(ctx, parseFnosLibraryActionParams(action.Params), false)
 	case domain.AutomationActionFnosRefreshMetadata:
@@ -649,6 +656,112 @@ func (s *Service) runEmbyCompleteMediaInfo(ctx context.Context, params embyActio
 	return map[string]any{"status": status, "success": success, "message": message, "data": result}
 }
 
+func (s *Service) runGuanyingRefresh(ctx context.Context, params guanyingRefreshActionParams, tracker *runChangeTracker) map[string]any {
+	if s.guanying == nil {
+		return map[string]any{"status": "failed", "success": false, "message": "观影联动服务未就绪"}
+	}
+	storageID := params.storageID
+	storageName := params.storageName
+	if params.mode == guanying.ModeGlobal {
+		storageID = 0
+		storageName = ""
+	}
+	req := guanying.RefreshRequest{
+		ConfigID:     params.configID,
+		Mode:         params.mode,
+		StorageID:    storageID,
+		StorageName:  storageName,
+		ScanMode:     params.scanMode,
+		FallbackMode: params.fallbackMode,
+	}
+	targetKey := guanyingChangeTargetKey(params)
+	consumedSeq := 0
+	if params.scanMode == guanying.ScanModeIncremental {
+		var rawChanges []embyproxy.MediaPathChange
+		req.HasUpstream, rawChanges, consumedSeq = tracker.pendingFor(targetKey)
+		if len(rawChanges) > 0 {
+			changes := make([]guanying.PathChange, 0, len(rawChanges))
+			for _, ch := range rawChanges {
+				changes = append(changes, guanying.PathChange{
+					RelPath:    ch.RelPath,
+					TaskRelDir: ch.TaskRelDir,
+					UpdateType: ch.UpdateType,
+					IsDir:      ch.IsDir,
+				})
+			}
+			req.Changes = changes
+		}
+	}
+	result, err := s.guanying.Refresh(ctx, req)
+	if err != nil {
+		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+	}
+	if params.scanMode == guanying.ScanModeIncremental {
+		tracker.markConsumed(targetKey, consumedSeq)
+	}
+	message := formatGuanyingRefreshMessage(result)
+	data := map[string]any{
+		"guanying_id":   result.ConfigID,
+		"guanying_name": result.ConfigName,
+		"mode":          result.Mode,
+		"scan_mode":     params.scanMode,
+		"storage_id":    result.StorageID,
+		"storage_name":  result.StorageName,
+	}
+	if result.PathsCount > 0 {
+		data["paths_count"] = result.PathsCount
+	}
+	if len(result.SamplePaths) > 0 {
+		data["sample_paths"] = result.SamplePaths
+	}
+	if result.Fallback {
+		data["fallback"] = true
+	}
+	if result.FallbackReason != "" {
+		data["fallback_reason"] = result.FallbackReason
+	}
+	if result.SkipReason != "" {
+		data["skip_reason"] = result.SkipReason
+	}
+	return map[string]any{
+		"status":  "success",
+		"success": true,
+		"message": message,
+		"data":    data,
+	}
+}
+
+func formatGuanyingRefreshMessage(result guanying.RefreshResult) string {
+	switch result.Mode {
+	case "path":
+		if result.StorageName != "" {
+			return fmt.Sprintf("已按路径通知观影增量扫描（%s，%d 个路径）", result.StorageName, result.PathsCount)
+		}
+		return fmt.Sprintf("已按路径通知观影增量扫描（%d 个路径）", result.PathsCount)
+	case "skipped":
+		if msg := strings.TrimSpace(result.SkipReason); msg != "" {
+			return msg
+		}
+		return "已跳过通知观影"
+	case guanying.ModeStorage:
+		if result.Fallback && result.FallbackReason != "" {
+			if result.StorageName != "" {
+				return fmt.Sprintf("%s，已降级扫描观影存储源：%s", result.FallbackReason, result.StorageName)
+			}
+			return result.FallbackReason + "，已降级扫描指定观影存储源"
+		}
+		if result.StorageName != "" {
+			return "已通知观影扫描存储源：" + result.StorageName
+		}
+		return "已通知观影扫描指定存储源"
+	default:
+		if result.Fallback && result.FallbackReason != "" {
+			return result.FallbackReason + "，已降级通知观影扫描"
+		}
+		return "已通知观影按路径映射扫描"
+	}
+}
+
 func (s *Service) runFnosLibraryAction(ctx context.Context, params fnosLibraryActionParams, refreshMetadata bool) map[string]any {
 	if s.fnos == nil {
 		return map[string]any{"status": "failed", "success": false, "message": "飞牛影视服务未就绪"}
@@ -809,6 +922,8 @@ func actionDisplayName(action RuleAction) string {
 		return "Emby/JF 扫库"
 	case domain.AutomationActionEmbyCompleteMediaInfo:
 		return "Emby/JF 补媒体信息"
+	case domain.AutomationActionGuanyingRefresh:
+		return "观影刷库"
 	case domain.AutomationActionFnosScan:
 		return "飞牛影视扫库"
 	case domain.AutomationActionFnosRefreshMetadata:

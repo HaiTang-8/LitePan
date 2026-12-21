@@ -28,6 +28,7 @@ const (
 	AutomationActionDelay                 = "delay"
 	AutomationActionEmbyRefresh           = "emby_refresh"
 	AutomationActionEmbyCompleteMediaInfo = "emby_complete_media_info"
+	AutomationActionGuanyingRefresh       = "guanying_refresh"
 	AutomationActionFnosScan              = "fnos_scan"
 	AutomationActionFnosRefreshMetadata   = "fnos_refresh_metadata"
 

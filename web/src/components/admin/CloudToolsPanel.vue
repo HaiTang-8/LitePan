@@ -28,7 +28,7 @@ const { runLoad } = useSettingsLoad();
 
 const searchQuery = ref("");
 const searchInputRef = ref<HTMLInputElement | null>(null);
-const cardTitles = ["Emby/Jellyfin 反代", "飞牛影视反代", "115 STRM 增强", "夸克 STRM 接管", "AI 辅助识别", "目录整理分类", "从服务器上传", "垃圾清理工具", "视频海报生成", "STRM 删除监控"];
+const cardTitles = ["Emby/Jellyfin 反代", "飞牛影视反代", "观影联动", "115 STRM 增强", "夸克 STRM 接管", "AI 辅助识别", "目录整理分类", "从服务器上传", "垃圾清理工具", "视频海报生成", "STRM 删除监控"];
 
 function matches(title: string) {
   return containsQuery(title, searchQuery.value);

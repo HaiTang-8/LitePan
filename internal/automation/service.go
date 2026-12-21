@@ -12,6 +12,7 @@ import (
 	"litepan/internal/eventbus"
 	filesvc "litepan/internal/file"
 	"litepan/internal/fnosproxy"
+	"litepan/internal/guanying"
 	"litepan/internal/mediaorganize"
 	"litepan/internal/strm"
 	"litepan/internal/strmscrape"
@@ -25,6 +26,7 @@ type Service struct {
 	strmScrape *strmscrape.Service
 	organize   *mediaorganize.Service
 	emby       *embyproxy.Service
+	guanying   *guanying.Service
 	fnos       *fnosproxy.Service
 	files      *filesvc.Service
 	log        *slog.Logger
@@ -51,6 +53,7 @@ type Options struct {
 	StrmScrape *strmscrape.Service
 	Organize   *mediaorganize.Service
 	Emby       *embyproxy.Service
+	Guanying   *guanying.Service
 	Fnos       *fnosproxy.Service
 	Files      *filesvc.Service
 	Log        *slog.Logger
@@ -138,6 +141,7 @@ func New(opts Options) *Service {
 		strmScrape:   opts.StrmScrape,
 		organize:     opts.Organize,
 		emby:         opts.Emby,
+		guanying:     opts.Guanying,
 		fnos:         opts.Fnos,
 		files:        opts.Files,
 		log:          log,
@@ -369,11 +373,22 @@ func (s *Service) ListOptions(ctx context.Context) (map[string]any, error) {
 			})
 		}
 	}
+	guanyingConfigs := make([]map[string]any, 0)
+	if s.guanying != nil {
+		for _, cfg := range s.guanying.Snapshots() {
+			guanyingConfigs = append(guanyingConfigs, map[string]any{
+				"id":         cfg.ID,
+				"name":       cfg.Name,
+				"server_url": cfg.ServerURL,
+			})
+		}
+	}
 	fnosReady := s.fnos != nil && s.fnos.ManagementConfigured()
 	return map[string]any{
 		"strm_tasks":            strmData,
 		"organize_tasks":        organizeData,
 		"emby_configs":          embyConfigs,
+		"guanying_configs":      guanyingConfigs,
 		"fnos_management_ready": fnosReady,
 	}, nil
 }

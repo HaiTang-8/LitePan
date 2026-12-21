@@ -3,7 +3,7 @@ import { http } from "./client";
 export type AutomationTriggerType = "daily" | "interval" | "advanced" | "webhook" | "offline_download" | "organize_completed";
 export type AutomationStatus = "running" | "paused";
 export type AutomationCondition = "always" | "prev_success" | "prev_failed";
-export type AutomationActionType = "cache_clear" | "organize" | "strm" | "strm_scrape" | "delay" | "emby_refresh" | "emby_complete_media_info" | "fnos_scan" | "fnos_refresh_metadata";
+export type AutomationActionType = "cache_clear" | "organize" | "strm" | "strm_scrape" | "delay" | "emby_refresh" | "emby_complete_media_info" | "fnos_scan" | "fnos_refresh_metadata" | "guanying_refresh";
 
 export interface AutomationAction {
   id: string;
@@ -73,6 +73,11 @@ export interface AutomationOptions {
     id: string;
     name: string;
     emby_url: string;
+  }>;
+  guanying_configs?: Array<{
+    id: string;
+    name: string;
+    server_url: string;
   }>;
   fnos_management_ready: boolean;
 }

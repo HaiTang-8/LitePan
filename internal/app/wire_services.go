@@ -19,6 +19,7 @@ import (
 	"litepan/internal/fnosproxy"
 	"litepan/internal/fusemount"
 	"litepan/internal/fusereadcache"
+	"litepan/internal/guanying"
 	"litepan/internal/logx"
 	"litepan/internal/mediaorganize"
 	"litepan/internal/offlinedownload"
@@ -51,6 +52,7 @@ type servicesBundle struct {
 	cacheRetention   *cacheretention.Service
 	crossTransfer    *crosstransfer.Service
 	embyProxy        *embyproxy.Service
+	guanying         *guanying.Service
 	fnosProxy        *fnosproxy.Service
 	favorites        *favorites.Service
 	quarktv          *quarktv.Service
@@ -189,6 +191,12 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 			return item.ID, nil
 		},
 	})
+	guanyingSvc := guanying.New(guanying.Options{
+		Settings:     st.settings,
+		StrmDir:      cfg.StrmDir,
+		ListAccounts: st.store.Accounts.List,
+		Log:          logs.For(logx.ModuleSystem),
+	})
 	fnosProxySvc := fnosproxy.New(fnosproxy.Options{
 		Settings:       st.settings,
 		Playback:       playbackSvc,
@@ -211,6 +219,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		StrmScrape: strmScrapeSvc,
 		Organize:   mediaOrganizeSvc,
 		Emby:       embyProxySvc,
+		Guanying:   guanyingSvc,
 		Fnos:       fnosProxySvc,
 		Files:      fileSvc,
 		Log:        logs.For(logx.ModuleSystem),
@@ -238,6 +247,7 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		cacheRetention:   retentionSvc,
 		crossTransfer:    crossTransferSvc,
 		embyProxy:        embyProxySvc,
+		guanying:         guanyingSvc,
 		fnosProxy:        fnosProxySvc,
 		favorites:        favoritesSvc,
 		quarktv:          quarktvSvc,

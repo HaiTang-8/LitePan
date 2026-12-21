@@ -123,6 +123,53 @@ func parseEmbyRefreshActionParams(params map[string]any) embyRefreshActionParams
 	}
 }
 
+type guanyingRefreshActionParams struct {
+	configID            string
+	mode                string
+	storageID           int64
+	storageName         string
+	scanMode            string
+	fallbackMode        string
+	invalidScanMode     bool
+	invalidFallbackMode bool
+}
+
+func parseGuanyingRefreshActionParams(params map[string]any) guanyingRefreshActionParams {
+	storageID := anyInt64(params["storage_id"])
+	mode := strings.TrimSpace(anyString(params["mode"]))
+	if mode == "" {
+		mode = "storage"
+	}
+	scanMode := strings.TrimSpace(anyString(params["scan_mode"]))
+	invalidScanMode := false
+	switch scanMode {
+	case "":
+		scanMode = "incremental"
+	case "incremental", "full":
+	default:
+		invalidScanMode = true
+	}
+	fallbackMode := strings.TrimSpace(anyString(params["fallback_mode"]))
+	invalidFallbackMode := false
+	switch fallbackMode {
+	case "":
+		fallbackMode = "skip"
+	case "skip", "scan":
+	default:
+		invalidFallbackMode = true
+	}
+	return guanyingRefreshActionParams{
+		configID:            strings.TrimSpace(anyString(params["guanying_id"])),
+		mode:                mode,
+		storageID:           storageID,
+		storageName:         strings.TrimSpace(anyString(params["storage_name"])),
+		scanMode:            scanMode,
+		fallbackMode:        fallbackMode,
+		invalidScanMode:     invalidScanMode,
+		invalidFallbackMode: invalidFallbackMode,
+	}
+}
+
 type fnosLibraryActionParams struct {
 	libraryID   string
 	libraryName string

@@ -613,6 +613,49 @@
               <div class="field-tip">日常联动建议仅补充缺失信息；元数据错误时再替换全部。</div>
             </div>
           </template>
+          <template v-else-if="isGuanyingAction(configAction)">
+            <div class="cfg-row">
+              <label>观影配置</label>
+              <AppSelect
+                v-model="configAction.params.guanying_id"
+                :options="guanyingConfigOptions"
+                placeholder="请选择观影配置"
+                @update:model-value="guanyingId => onGuanyingConfigChange(configAction, guanyingId)"
+              />
+            </div>
+            <div class="cfg-row">
+              <label>扫描方式</label>
+              <AppSelect v-model="configAction.params.scan_mode" :options="guanyingRefreshScanModeOptions" />
+              <div v-if="configAction.params.scan_mode === 'incremental'" class="field-tip">将前面 STRM / 刮削实际变动的路径自动换算为 WebDAV 目录通知观影局部刷新，无变动时自动跳过。</div>
+            </div>
+            <div v-if="configAction.params.scan_mode === 'incremental'" class="cfg-row">
+              <label>无法增量时</label>
+              <AppSelect v-model="configAction.params.fallback_mode" :options="guanyingRefreshFallbackOptions" />
+              <div class="field-tip">无上游变动路径或单次变动过多无法增量时生效。</div>
+            </div>
+            <div class="cfg-row">
+              <label>作用范围</label>
+              <AppSelect
+                v-model="configAction.params.mode"
+                :options="guanyingRefreshScopeOptions"
+                @update:model-value="mode => onGuanyingModeChange(configAction, mode)"
+              />
+            </div>
+            <div v-if="configAction.params.mode === 'storage'" class="cfg-row">
+              <label>目标存储源</label>
+              <AppSelect
+                v-model="configAction.params.storage_id"
+                :options="guanyingStorageOptions"
+                :disabled="guanyingStoragesLoading || !configAction.params.guanying_id"
+                :placeholder="guanyingStoragesLoading ? '正在加载存储源...' : '请选择目标存储源'"
+                @update:model-value="storageId => onGuanyingStorageChange(configAction, storageId)"
+              />
+              <div class="field-tip">存储源列表从观影服务端实时拉取，仅在配置该动作时按需加载。</div>
+              <button class="inline-link-btn" type="button" :disabled="guanyingStoragesLoading || !configAction.params.guanying_id" @click="ensureGuanyingStoragesLoaded(true)">
+                {{ guanyingStoragesLoading ? '加载中...' : '刷新存储源列表' }}
+              </button>
+            </div>
+          </template>
         </div>
       </div>
 
@@ -679,6 +722,7 @@ import {
 } from '../../api/automation'
 import { fetchEmbyLibraries } from '../../api/emby'
 import { fetchFnosLibraries } from '../../api/fnos'
+import { fetchGuanyingStorages } from '../../api/guanying'
 import { formatTime } from '../../utils/format'
 import '@/styles/admin-table.css'
 import SvgIcon from "@/components/icons/SvgIcon.vue";
@@ -697,7 +741,7 @@ const expandedRunIds = ref(new Set())
 const runsDrawerVisible = ref(false)
 const runsLoading = ref(false)
 const accounts = ref([])
-const emptyOptions = () => ({ organize_tasks: [], strm_tasks: [], emby_configs: [], fnos_management_ready: false })
+const emptyOptions = () => ({ organize_tasks: [], strm_tasks: [], emby_configs: [], guanying_configs: [], fnos_management_ready: false })
 const options = ref(emptyOptions())
 const embyLibraries = ref([])
 const embyLibrariesLoading = ref(false)
@@ -706,6 +750,11 @@ const embyLibrariesConfigID = ref('')
 const fnosLibraries = ref([])
 const fnosLibrariesLoading = ref(false)
 const fnosLibrariesLoaded = ref(false)
+const guanyingStoragesByConfig = ref({})
+const guanyingStoragesLoadedByConfig = ref({})
+const guanyingStoragesLoading = ref(false)
+const guanyingStoragesLoadingConfigID = ref('')
+let guanyingStoragesSeq = 0
 const validationIssues = ref([])
 const validationOk = ref(false)
 const timePickerVisible = ref(false)
@@ -754,6 +803,28 @@ const embyScopedActionDefinition = {
   normalize: normalizeEmbyActionParams,
   canApply: canApplyEmbyAction
 }
+
+const normalizeGuanyingStorageID = value => {
+  const n = Number(value || 0)
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+}
+
+const normalizeGuanyingRefreshActionParams = (params = {}) => {
+  const mode = params.mode === 'global' ? 'global' : 'storage'
+  const storageId = mode === 'storage' ? normalizeGuanyingStorageID(params.storage_id) : 0
+  return {
+    guanying_id: String(params.guanying_id || defaultGuanyingConfig()?.id || ''),
+    mode,
+    storage_id: storageId,
+    storage_name: mode === 'storage' ? String(params.storage_name || '').trim() : '',
+    scan_mode: params.scan_mode === 'full' ? 'full' : 'incremental',
+    fallback_mode: params.fallback_mode === 'scan' ? 'scan' : 'skip'
+  }
+}
+
+const canApplyGuanyingAction = action => Boolean(String(action?.params?.guanying_id || '').trim()) && (
+  action?.params?.mode !== 'storage' || Number(action?.params?.storage_id || 0) > 0
+)
 let validationTimer = null
 let validationSeq = 0
 let rulesRefreshTimer = null
@@ -901,6 +972,17 @@ const ACTION_DEFINITIONS = {
     canApply: action => Boolean(options.value.fnos_management_ready && String(action.params.library_id || '').trim()),
     nodeTitle: action => `飞牛影视刷新元数据「${action.params.library_name || '未选择'}」`,
     previewTitle: action => `飞牛影视刷新元数据[${action.params.library_name || '未选择'}]`
+  },
+  guanying_refresh: {
+    group: 'media',
+    label: '观影刷库',
+    optionLabel: '观影刷库',
+    icon: 'server',
+    desc: '原生通知观影按改动路径局部刷新缓存并刮削入库',
+    normalize: normalizeGuanyingRefreshActionParams,
+    canApply: canApplyGuanyingAction,
+    nodeTitle: action => `观影 ${guanyingRefreshModeLabel(action)}「${guanyingRefreshTargetLabel(action)}」`,
+    previewTitle: action => `观影${guanyingRefreshModeLabel(action)}[${guanyingRefreshTargetLabel(action)}]`
   }
 }
 
@@ -999,6 +1081,21 @@ const fnosRefreshModeOptions = [
   { value: 0, label: '替换所有元数据' }
 ]
 
+const guanyingRefreshScanModeOptions = [
+  { value: 'incremental', label: '仅扫描改动路径（推荐）' },
+  { value: 'full', label: '全量扫描目标范围' }
+]
+
+const guanyingRefreshFallbackOptions = [
+  { value: 'skip', label: '跳过扫库（推荐）' },
+  { value: 'scan', label: '降级为按范围全扫' }
+]
+
+const guanyingRefreshScopeOptions = [
+  { value: 'storage', label: '指定存储源（推荐）' },
+  { value: 'global', label: '按观影路径映射自动匹配' }
+]
+
 const embyConfigOptions = computed(() => (options.value.emby_configs || []).map(item => ({
   value: item.id,
   label: item.name
@@ -1009,6 +1106,16 @@ const embyLibraryOptions = computed(() => embyLibraries.value.map(item => ({
   label: item.name
 })))
 const fnosLibraryOptions = computed(() => fnosLibraries.value.map(item => ({ value: item.id, label: item.name })))
+const guanyingConfigOptions = computed(() => (options.value.guanying_configs || []).map(item => ({
+  value: item.id,
+  label: item.name
+})))
+const currentGuanyingConfigID = computed(() => String(configAction.value?.params?.guanying_id || '').trim())
+const guanyingStorages = computed(() => guanyingStoragesByConfig.value[currentGuanyingConfigID.value] || [])
+const guanyingStorageOptions = computed(() => guanyingStorages.value.map(item => ({
+  value: Number(item.id),
+  label: `${item.name} (${item.type})`
+})))
 
 const linkedActionItems = computed(() => (
   form.actions
@@ -1256,6 +1363,11 @@ const resetForm = () => {
   embyLibrariesConfigID.value = ''
   fnosLibraries.value = []
   fnosLibrariesLoaded.value = false
+  guanyingStoragesSeq += 1
+  guanyingStoragesByConfig.value = {}
+  guanyingStoragesLoadedByConfig.value = {}
+  guanyingStoragesLoading.value = false
+  guanyingStoragesLoadingConfigID.value = ''
   validationIssues.value = []
   validationOk.value = false
 }
@@ -1365,6 +1477,10 @@ const openConfig = (mode, actionIndex = -1) => {
       void ensureEmbyLibrariesLoaded()
     }
     if (isFnosAction(targetAction)) void ensureFnosLibrariesLoaded()
+    if (isGuanyingAction(targetAction)) {
+      normalizeGuanyingAction(targetAction)
+      if (targetAction.params.mode === 'storage') void ensureGuanyingStoragesLoaded()
+    }
   }
   configVisible.value = true
 }
@@ -1579,6 +1695,7 @@ const applyConfig = () => {
   if (configAction.value) ensureStrmRunMode(configAction.value)
   if (isEmbyScopedAction(configAction.value)) normalizeEmbyScopedAction(configAction.value)
   if (isFnosAction(configAction.value)) onFnosLibraryChange(configAction.value, configAction.value.params.library_id)
+  if (isGuanyingAction(configAction.value)) normalizeGuanyingAction(configAction.value)
   if (pendingConfigAction.value) {
     const action = pendingConfigAction.value
     const insertIndex = pendingConfigInsertIndex.value
@@ -1741,6 +1858,133 @@ const onFnosLibraryChange = (action, libraryId) => {
   if (!isFnosAction(action)) return
   action.params.library_id = String(libraryId || '')
   action.params.library_name = fnosLibraries.value.find(item => String(item.id) === action.params.library_id)?.name || String(action.params.library_name || '')
+}
+
+const defaultGuanyingConfig = () => (
+  (options.value.guanying_configs || [])[0] || null
+)
+
+const findGuanyingConfig = (guanyingId) => (
+  (options.value.guanying_configs || []).find(item => String(item.id) === String(guanyingId)) || null
+)
+
+const getGuanyingStorages = (guanyingId) => (
+  guanyingStoragesByConfig.value[String(guanyingId || '').trim()] || []
+)
+
+const findGuanyingStorage = (guanyingId, storageId) => (
+  getGuanyingStorages(guanyingId).find(item => Number(item.id) === Number(storageId)) || null
+)
+
+const isGuanyingAction = action => action?.type === 'guanying_refresh'
+
+const autoSelectSingleGuanyingStorage = (action) => {
+  if (!isGuanyingAction(action) || action.params.mode !== 'storage') return
+  const guanyingId = String(action.params.guanying_id || '').trim()
+  if (!guanyingId || !guanyingStoragesLoadedByConfig.value[guanyingId]) return
+  const list = getGuanyingStorages(guanyingId)
+  const currentId = normalizeGuanyingStorageID(action.params.storage_id)
+  if (currentId > 0) {
+    const hit = findGuanyingStorage(guanyingId, currentId)
+    if (hit) {
+      action.params.storage_name = hit.name
+      return
+    }
+    action.params.storage_id = 0
+    action.params.storage_name = ''
+  }
+  if (list.length === 1) {
+    const only = list[0]
+    action.params.storage_id = normalizeGuanyingStorageID(only.id)
+    action.params.storage_name = only.name
+  }
+}
+
+const normalizeGuanyingAction = (action) => {
+  if (!isGuanyingAction(action)) return
+  const prevConfigId = String(action.params.guanying_id || '').trim()
+  if (!findGuanyingConfig(prevConfigId)) {
+    const fallbackId = defaultGuanyingConfig()?.id || ''
+    action.params.guanying_id = fallbackId
+    if (prevConfigId && prevConfigId !== fallbackId) {
+      action.params.storage_id = 0
+      action.params.storage_name = ''
+    }
+  }
+  action.params.mode = action.params.mode === 'global' ? 'global' : 'storage'
+  action.params.scan_mode = action.params.scan_mode === 'full' ? 'full' : 'incremental'
+  action.params.fallback_mode = action.params.fallback_mode === 'scan' ? 'scan' : 'skip'
+  if (action.params.mode !== 'storage') {
+    action.params.storage_id = 0
+    action.params.storage_name = ''
+    return
+  }
+  const guanyingId = String(action.params.guanying_id || '').trim()
+  action.params.storage_id = normalizeGuanyingStorageID(action.params.storage_id)
+  action.params.storage_name = findGuanyingStorage(guanyingId, action.params.storage_id)?.name || String(action.params.storage_name || '').trim()
+}
+
+const ensureGuanyingStoragesLoaded = async (force = false) => {
+  const action = configAction.value
+  if (!isGuanyingAction(action)) return
+  const guanyingId = String(action?.params?.guanying_id || '').trim()
+  if (!guanyingId) return
+  if (guanyingStoragesLoading.value && guanyingStoragesLoadingConfigID.value === guanyingId && !force) return
+  if (guanyingStoragesLoadedByConfig.value[guanyingId] && !force) {
+    autoSelectSingleGuanyingStorage(action)
+    return
+  }
+  const seq = ++guanyingStoragesSeq
+  guanyingStoragesLoadingConfigID.value = guanyingId
+  guanyingStoragesLoading.value = true
+  try {
+    const items = await fetchGuanyingStorages(guanyingId)
+    if (seq !== guanyingStoragesSeq || String(configAction.value?.params?.guanying_id || '').trim() !== guanyingId) return
+    guanyingStoragesByConfig.value = {
+      ...guanyingStoragesByConfig.value,
+      [guanyingId]: Array.isArray(items) ? items : []
+    }
+    guanyingStoragesLoadedByConfig.value = {
+      ...guanyingStoragesLoadedByConfig.value,
+      [guanyingId]: true
+    }
+    autoSelectSingleGuanyingStorage(configAction.value)
+  } catch (error) {
+    if (seq === guanyingStoragesSeq) {
+      toast.error('加载观影存储源失败: ' + getApiErrorMessage(error, '请检查观影联动配置'))
+    }
+  } finally {
+    if (seq === guanyingStoragesSeq) {
+      guanyingStoragesLoading.value = false
+      guanyingStoragesLoadingConfigID.value = ''
+    }
+  }
+}
+
+const onGuanyingConfigChange = (action, guanyingId) => {
+  if (!isGuanyingAction(action)) return
+  action.params.guanying_id = String(guanyingId || '')
+  action.params.storage_id = 0
+  action.params.storage_name = ''
+  if (action.params.mode === 'storage') void ensureGuanyingStoragesLoaded()
+}
+
+const onGuanyingModeChange = (action, mode) => {
+  if (!isGuanyingAction(action)) return
+  action.params.mode = mode === 'global' ? 'global' : 'storage'
+  if (action.params.mode === 'storage') {
+    void ensureGuanyingStoragesLoaded()
+  } else {
+    action.params.storage_id = 0
+    action.params.storage_name = ''
+  }
+}
+
+const onGuanyingStorageChange = (action, storageId) => {
+  if (!isGuanyingAction(action)) return
+  const id = normalizeGuanyingStorageID(storageId)
+  action.params.storage_id = id
+  action.params.storage_name = findGuanyingStorage(action.params.guanying_id, id)?.name || ''
 }
 
 const normalizeActions = (actions) => actions.map((action, index) => ({
@@ -1932,6 +2176,27 @@ const embyRefreshTargetLabel = (action) => {
     return `${embyName} · ${libraryName}`
   }
   return embyName
+}
+
+const guanyingDisplayLabel = (action) => {
+  const config = findGuanyingConfig(action?.params?.guanying_id) || defaultGuanyingConfig()
+  return config?.name || '未选择观影配置'
+}
+
+const guanyingRefreshModeLabel = (action) => {
+  if (action?.params?.scan_mode === 'full') {
+    return action?.params?.mode === 'global' ? '全局全量扫描' : '存储源全量扫描'
+  }
+  return action?.params?.mode === 'global' ? '自动匹配增量扫描' : '存储源增量扫描'
+}
+
+const guanyingRefreshTargetLabel = (action) => {
+  const name = guanyingDisplayLabel(action)
+  if (action?.params?.mode === 'storage') {
+    const storageName = findGuanyingStorage(action?.params?.guanying_id, action?.params?.storage_id)?.name || String(action?.params?.storage_name || '').trim() || '未选择存储源'
+    return `${name} · ${storageName}`
+  }
+  return name
 }
 
 const findTaskLabel = (type, id) => {
@@ -2998,6 +3263,11 @@ defineExpose({
   color: #8b5cf6;
 }
 
+.node-ico.guanying_refresh {
+  background: color-mix(in srgb, #2563eb 16%, var(--panel));
+  color: #2563eb;
+}
+
 .node-ico.add {
   background: color-mix(in srgb, var(--ok) 16%, var(--panel));
   color: var(--ok);
@@ -3413,6 +3683,11 @@ defineExpose({
 .pick-ico.emby_complete_media_info {
   background: color-mix(in srgb, #8b5cf6 18%, var(--panel));
   color: #8b5cf6;
+}
+
+.pick-ico.guanying_refresh {
+  background: color-mix(in srgb, #2563eb 16%, var(--panel));
+  color: #2563eb;
 }
 
 /* ---- 动作选择面板：图标矩阵（Launchpad 风），深色模式跟随主题变量 ---- */
